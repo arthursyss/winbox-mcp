@@ -103,3 +103,12 @@ Second transcript (downloaded Release binary in clean VM): [`acceptance/linux-re
 - **Chat Kimi CLI backend live E2E:** `run_turn` with default `ChatSettings` (`ApiStyle::KimiCli`) spawned local Kimi Code CLI v2.11.1 (`node .../main.mjs -p --stdin --output-format stream-json`) using existing OAuth credentials from `~/.kimi-code`. Turn 1 answered `GUARDADO` and returned `context = [{"cli_session_id": "session_..."}]`; turn 2 resumed with `-S` and recalled the secret word `BANANA42`. No API key used or stored. Cancel aborts the spawned child via `JoinHandle::abort()` + `kill_on_drop(true)`.
 - **Register selected modal fix:** `run_register` no longer calls `configure_agent_offer(false)` (which cleared `agent_results` and reset checkboxes); results stay visible under a dedicated heading, binary path is shown, checkboxes and open modal are preserved, and `configure_agent_offer` only clears results/checkboxes on explicit open (`offer_now = true`).
 - **Local gates:** `cargo test --workspace` green (26 `winbox-mcp` lib tests + 13 `winbox-protocol` tests); `target/release/winbox-mcp.exe --version` = `winbox-mcp 0.3.0`; clean-HOME/minimal-PATH smoke test passed with `tools=11`.
+
+### Published Release v0.3.0 verification (downloaded assets)
+
+- **Release:** <https://github.com/arthursyss/winbox-mcp/releases/tag/v0.3.0> — CI run <https://github.com/arthursyss/winbox-mcp/actions/runs/52634685351> concluded **success** (Linux musl + clean offline `debian:12-slim` container gate 5m05s; Windows CRT-static + clean-HOME smoke 9m0s; publish job 8s).
+- Downloaded release assets matched `SHA256SUMS.txt` byte-for-byte (`sha256sum -c`: `OK` for both):
+  - `winbox-mcp.exe` (17,031,680 bytes): SHA-256 `f778349ed20cf050d3fd4212a914447acd6b266ff5936f7905ebd5c145efd510` — PE machine `0x8664`, system-only DLL imports verified; `--version` reported `winbox-mcp 0.3.0` and clean-HOME/minimal-PATH smoke passed with `tools=11`.
+  - `winbox-mcp` (21,363,792 bytes): SHA-256 `4e62d50d7223a91f323054fb795bf4db3a806a900454eae62aab8c661b890fef` — ELF `e_type=3`, `PT_INTERP=none`, `DT_NEEDED=none`.
+- Unauthenticated `HEAD` to `https://github.com/arthursyss/winbox-mcp/releases/latest/download/winbox-mcp.exe` and `.../winbox-mcp` returned **HTTP 200** with the matching sizes above.
+- Local install from the verified Release asset: copied to `~/.winbox-mcp/bin/winbox-mcp.exe` and ran `--install kimi-code` — `~/.kimi-code/mcp.json` now points `winbox` to the 0.3.0 binary (with timestamped backup `mcp.json.winbox-mcp.bak-*` and other servers such as `rea` preserved).
