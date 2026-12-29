@@ -70,8 +70,26 @@ C:\Temp\winbox-mcp.exe --detect-agents
 - **CI gates on that exact tag:** Linux musl build + offline `debian:12-slim` container acceptance passed in **3m58s**; Windows CRT-static PE/import checks and clean-HOME smoke tests passed in **5m1s**; release publication job passed in **32s**. (Only informational annotations: GitHub forcing Node 24 runtime for `actions/checkout@v4` / `upload-artifact@v4`.)
 - Downloaded all three release assets into a fresh directory. Both match `SHA256SUMS.txt` byte-for-byte:
   - `winbox-mcp.exe` (13,651,968 bytes): SHA-256 `653b4dc1ef5d4babf4ac5b1ff42d227973d9617b32d7734ca108fb3726478a65` — PE verified system-only imports and passed clean-HOME/minimal-PATH smoke tests in both `--stdio` and auto-pipe modes.
+
+  > Historical note: those were the hashes of the very first `v0.1.0` build. Moving the tag reference through the GitHub Git Refs API later triggered a second tag workflow (`52615595807`), which rebuilt and re-uploaded the `v0.1.0` assets. We re-downloaded and verified that the current `v0.1.0` assets match their attached `SHA256SUMS.txt` (current values: `winbox-mcp.exe` `f68e816b707c5e1e7cb3a4ad630a7d2f32a6b01644a81847b25717d7c4e04d94`, `winbox-mcp` unchanged `ea93283f2c573870ef23368bd66b3df1dfcff7520c463b1ec13863a6654c9071`). Always verify against the `SHA256SUMS.txt` attached to the release you download.
   - `winbox-mcp` (17,390,408 bytes): SHA-256 `ea93283f2c573870ef23368bd66b3df1dfcff7520c463b1ec13863a6654c9071` — Linux ELF `e_type=3` (static PIE), `PT_INTERP=none`, `DT_NEEDED=none`.
 - **Public unauthenticated downloads:** HTTP `HEAD` requests without credentials/tokens to the public release URLs for `winbox-mcp.exe` and `winbox-mcp` both returned **HTTP 200** with matching content lengths.
 - **Clean Linux VM with the downloaded Release binary:** the `winbox-mcp` file downloaded from the GitHub Release (not the local build) was re-tested inside the same offline, diskless, NIC-less, RAM-only Alpine VM environment with zero Rust/Node/Python: **all checks passed (`FAILS=0`, `ACCEPT_OVERALL=PASS`)**.
 
 Second transcript (downloaded Release binary in clean VM): [`acceptance/linux-release-download-alpine-transcript.txt`](acceptance/linux-release-download-alpine-transcript.txt).
+
+
+## 5. Release v0.2.0 — Agent Chat + persistent Terminal/Live Log (PASSED)
+
+- **Release:** <https://github.com/arthursyss/winbox-mcp/releases/tag/v0.2.0> — CI run <https://github.com/arthursyss/winbox-mcp/actions/runs/52627462765> concluded **success** (Linux musl + offline clean `debian:12-slim` container gate 4m11s; Windows CRT-static + clean-HOME smoke 8m16s; publish job 22s).
+- Downloaded the published assets into a clean directory and verified `SHA256SUMS.txt` byte-for-byte:
+  - `winbox-mcp.exe` (15,911,936 bytes): SHA-256 `2d2fc71fd484761a185bb6a46c9cb2257defe9a23c911a554bc6016bde029756` — PE system-only imports verified; downloaded exe reported `winbox-mcp 0.2.0` and passed clean-HOME/minimal-PATH smoke tests in both `--stdio` and auto-pipe modes.
+  - `winbox-mcp` (20,426,320 bytes): SHA-256 `e1ad614dededda018bb0517e953190a593f0080ddcf4ac919d794d561289515d` — static ELF PIE (`e_type=3`, `PT_INTERP=none`, `DT_NEEDED=none`).
+- `/releases/latest` resolves to `v0.2.0`, and unauthenticated HTTP `HEAD` to both `.../releases/latest/download/winbox-mcp.exe` and `.../winbox-mcp` returned **HTTP 200**.
+
+### Live functional proof of the new terminal and chat
+
+- **Persistent Shell (non-PTY concurrent `exec` channels over one persistent SSH connection):** an ignored live test against `lab_chr` ran continuous `/ping`, observed **7 streamed output batches over ~6.0s while still running**, sent **Ctrl+C** (aborting only exec channels), confirmed the SSH session stayed open, and ran `/system identity print` **in the same session**, receiving `name: CHR`. Verified visually in the GUI screenshot `screenshots/gui-terminal-live-ping.png` (rows streaming live, green streaming status).
+  - Root cause found during development: interactive RouterOS PTY sends VT100 cursor probes (`ESC Z`, `ESC[6n`) that block without a full screen emulator. Switching Shell to non-PTY exec channels on a reused SSH connection eliminated both the probes and stale per-command reconnects.
+- **Continuous Live Log (`/log print follow`):** opened the live stream in GUI, then separately injected a NEW log line `/log info winbox-live-marker-777` on the router — the line `script,info winbox-live-marker-777` appeared in the already-open GUI stream in real time (screenshot `screenshots/gui-live-log-streaming.png`). Subagent live tests also verified clean close stops the follow channel.
+- **Integrated Agent Chat:** loop unit/integration test with a local mock HTTP server executed **two real HTTP requests** (initial assistant `tool_calls` -> real `tools::dispatch` executing `router_list_profiles` -> tool result back to model -> final assistant answer), plus tests asserting API keys are never written to `chat-settings.toml`. GUI screenshot `screenshots/gui-agent-chat.png` shows the dock working with live session profile context and graceful key guidance when no API key is set. (No paid external LLM API call was made during tests.)
