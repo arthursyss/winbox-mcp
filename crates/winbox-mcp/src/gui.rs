@@ -487,6 +487,30 @@ impl WinboxGuiApp {
         })
     }
 
+    fn close_session(&mut self, idx: usize) {
+        if idx >= self.sessions.len() { return; }
+        let closed_label = self.sessions[idx].label.clone();
+        self.sessions.remove(idx);
+        self.crud_dialog = None;
+        self.confirm_remove = None;
+        self.comment_dialog = None;
+        self.selected_ids.clear();
+        self.data.clear();
+        self.loading.clear();
+        if self.sessions.is_empty() {
+            self.active_session = 0;
+            self.open_login_new();
+            self.login_notice = Some(format!("Session '{closed_label}' closed."));
+            self.last_action = format!("Session '{closed_label}' closed — back to login");
+        } else {
+            self.active_session = if idx < self.active_session { self.active_session - 1 } else { self.active_session.min(self.sessions.len() - 1) };
+            let active = self.active_session;
+            self.probe_session(active);
+            self.refresh_screen(self.active_screen);
+            self.last_action = format!("Closed session '{closed_label}'; active: {}", self.sessions[self.active_session].label);
+        }
+    }
+
     fn probe_session(&mut self, idx: usize) {
         let profile = self.sessions[idx].profile.clone();
         let mgr = self.manager.clone();
@@ -807,7 +831,7 @@ impl WinboxGuiApp {
                             if ui.add(egui::Button::new(RichText::new(&s.label).color(if active { p.text } else { p.text_muted })).frame(false)).clicked() {
                                 switch_to = Some(i);
                             }
-                            if self.sessions.len() > 1 && ui.add(egui::Button::new(RichText::new("x").size(t.small_font_size).color(p.text_muted)).frame(false)).clicked() {
+                            if ui.add(egui::Button::new(RichText::new("x").size(t.small_font_size).color(p.text_muted)).frame(false)).on_hover_text("Close this session").clicked() {
                                 close_idx = Some(i);
                             }
                         });
@@ -821,9 +845,7 @@ impl WinboxGuiApp {
                     self.probe_session(i);
                 }
                 if let Some(i) = close_idx {
-                    self.sessions.remove(i);
-                    self.active_session = self.active_session.min(self.sessions.len() - 1);
-                    self.refresh_screen(self.active_screen);
+                    self.close_session(i);
                 }
                 if ui.add(egui::Button::new(RichText::new("+").size(t.font_size + 2.0).color(p.accent)).fill(p.panel_bg).corner_radius(CornerRadius::same(t.radius)).min_size(Vec2::new(28.0, 26.0))).on_hover_text("New session (open login screen)").clicked() {
                     self.open_login_new();
@@ -1094,7 +1116,7 @@ impl WinboxGuiApp {
         let mut open = true;
         let mut close_after = false;
         let mut run_register = false;
-        egui::Window::new("MCP agent plug-and-play").open(&mut open).collapsible(false).resizable(true).default_width(640.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new("MCP agent plug-and-play").order(egui::Order::Foreground).open(&mut open).collapsible(false).resizable(true).default_width(640.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.label(RichText::new("Detected MCP agents on this machine. Registration writes a timestamped backup before touching any existing config and always uses --stdio.").color(p.text));
             let exe_disp = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_else(|_| "winbox-mcp".into());
             ui.label(RichText::new(format!("Binary registered: {exe_disp}")).color(p.text_muted).size(t.small_font_size));

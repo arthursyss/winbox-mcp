@@ -150,7 +150,7 @@ fn run_gui(config_path: PathBuf, theme: Option<String>, profile: Option<String>,
             .with_min_inner_size([1024.0, 640.0])
             .with_app_id("winbox-mcp")
             .with_maximized(false)
-            .with_active(false),
+            .with_active(true),
         multisampling: 0,
         ..Default::default()
     };

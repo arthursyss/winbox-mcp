@@ -194,6 +194,7 @@ impl CrudDialog {
         egui::Window::new(title.clone())
             .open(&mut win_open)
             .title_bar(false)
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
             .default_width(if t.pixel { 620.0 } else { 600.0 })
@@ -362,6 +363,7 @@ pub fn render_confirm_remove(ctx: &egui::Context, pal: &Palette, t: &Theme, stat
     let mut cancelled = false;
     let mut open = true;
     egui::Window::new("Confirmation needed")
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -398,6 +400,7 @@ pub fn render_comment_dialog(ctx: &egui::Context, pal: &Palette, t: &Theme, stat
     let mut cancel = false;
     let mut open = true;
     egui::Window::new("Comment")
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
