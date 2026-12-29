@@ -464,9 +464,22 @@ struct KimiRunStats {
     stderr_tail: String,
 }
 
-async fn run_kimi_cli_once(node_exe: &Path, main_mjs: &Path, workdir: &Path, sid: Option<&str>, prompt: &str, profile: &str, epoch: u64, tx: &mpsc::UnboundedSender<ChatUpdate>) -> Result<KimiRunStats, String> {
+pub fn load_kimi_cli_models() -> (Option<String>, Vec<String>) {
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+    let path = PathBuf::from(home).join(".kimi-code").join("config.toml");
+    let Ok(raw) = std::fs::read_to_string(path) else { return (None, Vec::new()); };
+    let Ok(doc) = raw.parse::<toml::Value>() else { return (None, Vec::new()); };
+    let default_model = doc.get("default_model").and_then(|v| v.as_str()).map(str::to_string);
+    let mut models: Vec<String> = doc.get("models").and_then(|m| m.as_table())
+        .map(|t| t.keys().cloned().collect()).unwrap_or_default();
+    models.sort();
+    (default_model, models)
+}
+
+async fn run_kimi_cli_once(node_exe: &Path, main_mjs: &Path, workdir: &Path, sid: Option<&str>, model: &str, prompt: &str, profile: &str, epoch: u64, tx: &mpsc::UnboundedSender<ChatUpdate>) -> Result<KimiRunStats, String> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let mut args: Vec<String> = vec![main_mjs.to_string_lossy().to_string(), "-p".into(), "--stdin".into(), "--output-format".into(), "stream-json".into()];
+    if !model.trim().is_empty() { args.push("-m".into()); args.push(model.trim().to_string()); }
     if let Some(s) = sid { args.push("-S".into()); args.push(s.to_string()); }
     let mut cmd = tokio::process::Command::new(node_exe);
     cmd.args(&args)
@@ -545,10 +558,10 @@ async fn run_kimi_cli_loop(settings: &ChatSettings, profile: &str, user_text: &s
     std::fs::create_dir_all(&workdir).map_err(|e| format!("cannot create {}: {e}", workdir.display()))?;
     let sid: Option<String> = base_context.first().and_then(|v| v.get("cli_session_id")).and_then(Json::as_str).map(str::to_string);
 
-    let first = run_kimi_cli_once(&node_exe, &main_mjs, &workdir, sid.as_deref(), user_text, profile, epoch, tx).await?;
+    let first = run_kimi_cli_once(&node_exe, &main_mjs, &workdir, sid.as_deref(), &settings.model, user_text, profile, epoch, tx).await?;
     let stats = if first.exit_code != 0 && first.assistant_count == 0 && sid.is_some() {
         emit_item(tx, epoch, ChatItem::Info("Sessao anterior do Kimi CLI ocupada ou expirada; iniciando sessao nova.".into()));
-        run_kimi_cli_once(&node_exe, &main_mjs, &workdir, None, user_text, profile, epoch, tx).await?
+        run_kimi_cli_once(&node_exe, &main_mjs, &workdir, None, &settings.model, user_text, profile, epoch, tx).await?
     } else {
         first
     };

@@ -548,6 +548,7 @@ async fn run_shell_exec_pool(
     queued_bytes: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<String, String> {
     let mut tasks = tokio::task::JoinSet::new();
+    let (stop_tx, _stop_rx) = watch::channel(0u64);
     emit_status(
         events,
         profile,
@@ -564,8 +565,13 @@ async fn run_shell_exec_pool(
                 queued_bytes.fetch_sub(data.len(), Ordering::Relaxed);
                 if data.contains('\x03') {
                     let n = tasks.len();
-                    tasks.abort_all();
-                    while tasks.try_join_next().is_some() {}
+                    let next_gen = *stop_tx.borrow() + 1;
+                    let _ = stop_tx.send(next_gen);
+                    let drain = async { while tasks.join_next().await.is_some() {} };
+                    if timeout(Duration::from_millis(2000), drain).await.is_err() {
+                        tasks.abort_all();
+                        while tasks.try_join_next().is_some() {}
+                    }
                     let msg = if n > 0 {
                         "\n[^C processo(s) interrompido(s) - terminal continua ativo]\n".to_string()
                     } else {
@@ -604,6 +610,7 @@ async fn run_shell_exec_pool(
                 }
 
                 let (mut read_half, write_half) = channel.split();
+                let mut stop_rx_task = stop_tx.subscribe();
                 let ev_tx = events.clone();
                 let prof = profile.to_string();
                 let _ = events.send(TermEvent::Output {
@@ -615,19 +622,27 @@ async fn run_shell_exec_pool(
                 tasks.spawn(async move {
                     let mut cleaner = StreamCleaner::new();
                     loop {
-                        match read_half.wait().await {
-                            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                                let text = cleaner.push(&String::from_utf8_lossy(&data));
-                                if !text.is_empty() {
-                                    let _ = ev_tx.send(TermEvent::Output {
-                                        profile: prof.clone(),
-                                        kind: TermKind::Shell,
-                                        text,
-                                    });
+                        tokio::select! {
+                            _ = stop_rx_task.changed() => {
+                                let _ = timeout(Duration::from_millis(1200), write_half.close()).await;
+                                break;
+                            }
+                            msg = read_half.wait() => {
+                                match msg {
+                                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                        let text = cleaner.push(&String::from_utf8_lossy(&data));
+                                        if !text.is_empty() {
+                                            let _ = ev_tx.send(TermEvent::Output {
+                                                profile: prof.clone(),
+                                                kind: TermKind::Shell,
+                                                text,
+                                            });
+                                        }
+                                    }
+                                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                                    Some(_) => {}
                                 }
                             }
-                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                            Some(_) => {}
                         }
                     }
                     let tail = cleaner.flush_pending();
@@ -918,7 +933,20 @@ mod tests {
         assert!(span >= 1.5, "ping batches were not spread over continuous execution (span={span}s)");
 
         terms.send_input(manager.clone(), profile.clone(), TermKind::Shell, "\x03".into(), tx.clone()).unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut seen_marker = false;
+        let mut post_marker = String::new();
+        let stop_wait_start = std::time::Instant::now();
+        while stop_wait_start.elapsed() < Duration::from_secs(6) {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await {
+                if let TermEvent::Output { text, .. } = ev {
+                    if !seen_marker && text.contains("[^C") { seen_marker = true; continue; }
+                    if seen_marker { post_marker.push_str(&text); }
+                }
+            }
+            if seen_marker && stop_wait_start.elapsed() > Duration::from_millis(3500) { break; }
+        }
+        assert!(seen_marker, "never received ^C marker");
+        assert!(!post_marker.contains("ms"), "ping rows kept streaming AFTER ^C marker: {post_marker:?}");
         let mut post = String::new();
         terms.send_input(manager.clone(), profile.clone(), TermKind::Shell, "/system identity print\n".into(), tx.clone()).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(10), async {

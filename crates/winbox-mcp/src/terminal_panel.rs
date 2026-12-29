@@ -122,10 +122,8 @@ impl TerminalPanel {
                 self.term_mgr.ensure_session(mgr.clone(), profile.to_string(), self.kind, self.tx.clone());
             }
         } else {
-            if ui.button("Ctrl+C").on_hover_text("Interrompe comando em execucao (ex.: /ping) sem fechar o terminal").clicked() {
-                self.stopped.remove(&key);
-                self.auto_block.remove(&key);
-                let _ = self.term_mgr.send_input(mgr.clone(), profile.to_string(), self.kind, "\x03".into(), self.tx.clone());
+            if ui.button("Ctrl+C").on_hover_text("Interrompe comando em execucao (ex.: /ping) sem fechar o terminal — ou aperte Ctrl+C no teclado").clicked() {
+                self.send_ctrl_c(profile, mgr);
             }
             if ui.button("Reconectar").on_hover_text("Reinicia a sessao SSH persistente").clicked() {
                 self.term_mgr.close_session(profile, self.kind);
@@ -153,8 +151,18 @@ impl TerminalPanel {
         }
     }
 
+    pub fn send_ctrl_c(&mut self, profile: &str, mgr: &Arc<RouterManager>) {
+        let key = (profile.to_string(), self.kind);
+        self.stopped.remove(&key);
+        self.auto_block.remove(&key);
+        let _ = self.term_mgr.send_input(mgr.clone(), profile.to_string(), self.kind, "\x03".into(), self.tx.clone());
+    }
+
     pub fn render_body(&mut self, ui: &mut Ui, profile: &str, mgr: &Arc<RouterManager>, p: &Palette, t: &Theme) {
         let key = (profile.to_string(), self.kind);
+        if self.kind == TermKind::Shell && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::C)) {
+            self.send_ctrl_c(profile, mgr);
+        }
         let should_auto_open = !self.stopped.contains(&key) && !self.auto_block.contains(&key) && !self.connecting.contains(&key);
         if should_auto_open && !self.term_mgr.is_active(profile, self.kind) {
             self.connecting.insert(key.clone());

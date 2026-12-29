@@ -824,7 +824,7 @@ impl WinboxGuiApp {
                     let dot_col = match s.connected { Some(true) => p.success, Some(false) => p.danger, None => p.warning };
                     let bg = if active { p.window_bg } else { Color32::TRANSPARENT };
                     let tab_frame = Frame::default().fill(bg).inner_margin(Margin::symmetric(8, 4)).corner_radius(CornerRadius::same(t.radius)).stroke(Stroke::new(if active { 1.0 } else { 0.0 }, p.border));
-                    let resp = tab_frame.show(ui, |ui| {
+                    tab_frame.show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let (rr, painter) = ui.allocate_painter(Vec2::new(9.0, 9.0), Sense::hover()); let r = rr.rect;
                             painter.circle_filled(r.center(), if t.pixel { 3.0 } else { 4.0 }, dot_col);
@@ -836,7 +836,6 @@ impl WinboxGuiApp {
                             }
                         });
                     });
-                    if resp.response.interact(Sense::click()).clicked() { switch_to = Some(i); }
                     ui.add_space(2.0);
                 }
                 if let Some(i) = switch_to {
@@ -2119,6 +2118,45 @@ async fn run_cli_raw(mgr: &RouterManager, profile: &str, cmd: &str) -> Result<St
     Ok(stdout)
 }
 
+fn json_cell_text(key: &str, val: &Json) -> String {
+    match val {
+        Json::String(s) => s.clone(),
+        Json::Null => String::new(),
+        Json::Object(map) => {
+            let ef = map.get("extra_fields").and_then(Json::as_object).unwrap_or(map);
+            if let Some(fam) = ef.get("key_feff1f").and_then(Json::as_u64) {
+                match fam {
+                    1 => {
+                        if let Some(n) = ef.get("key_feff20").and_then(Json::as_u64) {
+                            let ip = std::net::Ipv4Addr::from((n as u32).to_le_bytes());
+                            if let Some(p) = ef.get("key_feff25").and_then(Json::as_u64) { return format!("{ip}/{p}"); }
+                            if key.contains("dst") { return format!("{ip}/0"); }
+                            return ip.to_string();
+                        }
+                    }
+                    2 => {
+                        if let Some(s) = ef.get("key_feff21").and_then(Json::as_str) {
+                            if let Some(p) = ef.get("key_feff25").and_then(Json::as_u64) { return format!("{s}/{p}"); }
+                            return s.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(ifid) = ef.get("key_feff22").and_then(Json::as_u64) {
+                    return format!("interface #{ifid}");
+                }
+            }
+            let mut parts = Vec::new();
+            for (k, v) in map {
+                if k == "extra_fields" || k.starts_with("key_") { continue; }
+                parts.push(format!("{k}: {}", json_cell_text(k, v)));
+            }
+            if parts.is_empty() { "-".into() } else { parts.join(", ") }
+        }
+        other => other.to_string(),
+    }
+}
+
 fn domain_to_table(v: &Json) -> TableData {
     let items = v.get("items").and_then(Json::as_array).cloned().unwrap_or_default();
     let mut rows = Vec::new();
@@ -2127,8 +2165,8 @@ fn domain_to_table(v: &Json) -> TableData {
         if let Some(obj) = item.as_object() {
             let mut row = BTreeMap::new();
             for (k, val) in obj {
-                if k == "extra_fields" { continue; }
-                let s = match val { Json::String(s) => s.clone(), Json::Null => String::new(), other => other.to_string() };
+                if k == "extra_fields" || k.starts_with("key_") { continue; }
+                let s = json_cell_text(k, val);
                 row.insert(k.clone(), s);
             }
             if !row.contains_key("flags") {
@@ -2210,7 +2248,7 @@ fn preferred_columns(kind: ScreenKind, cols: &[String]) -> Vec<String> {
         ScreenKind::Interfaces => &["flags", "name", "type", "actual_mtu", "actual-mtu", "mtu", "mac_address", "mac-address"],
         ScreenKind::IpAddresses => &["flags", "address", "network", "interface", "vrf"],
         ScreenKind::IpFirewall => &["flags", "chain", "action", "src_address", "src-address", "dst_address", "dst-address", "protocol", "dst_port", "dst-port", "comment"],
-        ScreenKind::Routes => &["flags", "dst_address", "dst-address", "routing_table", "routing-table", "gateway", "distance", "scope"],
+        ScreenKind::Routes => &["flags", "dst_address", "dst-address", "gateway", "distance", "scope", "comment"],
         ScreenKind::Bridge => &["flags", "name", "actual_mtu", "mac_address", "mac-address", "protocol_mode", "comment"],
         ScreenKind::DhcpLeases => &["flags", "address", "mac_address", "host_name", "server", "comment"],
         _ => &[],
@@ -2223,7 +2261,7 @@ fn preferred_columns(kind: ScreenKind, cols: &[String]) -> Vec<String> {
     }
     if out.len() < 4 {
         for c in cols {
-            if c != "index" && c != "id" && !out.contains(c) && out.len() < 9 { out.push(c.clone()); }
+            if c != "index" && c != "id" && c != "active" && c != "inactive" && c != "rtype" && !(kind == ScreenKind::Routes && c == "type") && !out.contains(c) && out.len() < 9 { out.push(c.clone()); }
         }
     }
     out
@@ -2376,6 +2414,24 @@ mod tests {
         assert_eq!(rows[0].get("flags").map(String::as_str), Some("R"));
         assert_eq!(rows[0].get("mac-address").map(String::as_str), Some("00:50:56:24:00:42"));
         assert_eq!(rows[1].get("gateway").map(String::as_str), Some("192.168.23.2"));
+    }
+
+    #[test]
+    fn nested_route_unions_render_clean_strings_and_keep_id() {
+        let v = json!({"items": [
+            {"id": 1, "dst_address": {"extra_fields": {"key_feff1f": 1, "key_feff20": 0}}, "gateway": {"extra_fields": {"key_feff1f": 9, "key_feff22": 2}}, "active": 4, "rtype": 2, "type": 10},
+            {"id": 2, "dst_address": {"extra_fields": {"key_feff1f": 1, "key_feff20": 1550528, "key_feff25": 24}}, "gateway": {"extra_fields": {"key_feff1f": 1, "key_feff20": 2165811392u64}}, "active": 4, "type": 2}
+        ]});
+        let t = domain_to_table(&v);
+        assert_eq!(t.rows[0]["dst_address"], "0.0.0.0/0");
+        assert_eq!(t.rows[0]["gateway"], "interface #2");
+        assert_eq!(t.rows[1]["dst_address"], "192.168.23.0/24");
+        assert_eq!(t.rows[1]["gateway"], "192.168.23.129");
+        assert_eq!(t.rows[1]["id"], "2");
+        assert!(!t.columns.iter().any(|c| c == "extra_fields" || c.starts_with("key_")));
+        assert!(!t.rows[0]["dst_address"].contains("extra_fields"));
+        let pref = preferred_columns(ScreenKind::Routes, &t.columns);
+        assert!(!pref.contains(&"active".to_string()) && !pref.contains(&"rtype".to_string()));
     }
 
     #[test]

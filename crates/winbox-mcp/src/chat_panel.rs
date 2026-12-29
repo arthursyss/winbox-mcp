@@ -1,5 +1,5 @@
 use crate::agent_chat::{
-    chat_presets, load_chat_settings, locate_kimi_cli, resolve_api_key, run_turn, save_chat_settings, ApiStyle, ChatItem, ChatSettings, ChatUpdate,
+    chat_presets, load_chat_settings, load_kimi_cli_models, locate_kimi_cli, resolve_api_key, run_turn, save_chat_settings, ApiStyle, ChatItem, ChatSettings, ChatUpdate,
 };
 use crate::router::RouterManager;
 use crate::theme::{Palette, Theme};
@@ -185,7 +185,37 @@ impl ChatPanel {
 
                 if self.settings.style == ApiStyle::KimiCli {
                     Frame::default().fill(p.panel_bg).inner_margin(Margin::symmetric(8, 5)).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(t.radius)).show(ui, |ui| {
-                        ui.add(egui::Label::new(RichText::new("Usa o Kimi Code CLI instalado e seu login OAuth de ~/.kimi-code (sem API key). Tools via mcp.json global; memoria da conversa pela sessao -S do CLI. Configure o MCP winbox com 'Agents' ou no ~/.kimi-code/mcp.json.").size(t.small_font_size).color(p.text_muted)).wrap());
+                        ui.add(egui::Label::new(RichText::new("Usa o Kimi Code CLI instalado e seu login OAuth de ~/.kimi-code (sem API key). Tools via mcp.json global; memoria pela sessao -S do CLI.").size(t.small_font_size).color(p.text_muted)).wrap());
+                        ui.add_space(4.0);
+                        let (def_model, models) = load_kimi_cli_models();
+                        let cur_lbl = if self.settings.model.trim().is_empty() {
+                            format!("Padrao ({})", def_model.clone().unwrap_or_else(|| "auto".into()))
+                        } else { self.settings.model.clone() };
+                        let mut chosen: Option<String> = None;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Modelo:").size(t.small_font_size).color(p.text)).on_hover_text("Modelo do Kimi CLI (-m). Trocar inicia sessao nova do chat.");
+                            egui::ComboBox::from_id_salt("kimi_cli_model_select")
+                                .selected_text(RichText::new(cur_lbl).color(p.accent).size(t.small_font_size))
+                                .width((ui.available_width() - 8.0).max(160.0))
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(self.settings.model.is_empty(), format!("Padrao da config ({})", def_model.as_deref().unwrap_or("auto"))).clicked() {
+                                        chosen = Some(String::new());
+                                    }
+                                    for m in &models {
+                                        if ui.selectable_label(self.settings.model == m.as_str(), m).clicked() {
+                                            chosen = Some(m.clone());
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some(new_model) = chosen {
+                            if new_model != self.settings.model {
+                                self.settings.model = new_model;
+                                self.context.clear();
+                                let _ = save_chat_settings(&self.config_file, &self.settings);
+                                self.items.push(ChatItem::Info("Modelo alterado — proxima mensagem abre sessao nova com o modelo escolhido.".into()));
+                            }
+                        }
                     });
                 }
 
