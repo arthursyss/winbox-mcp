@@ -43,8 +43,8 @@ Get-Content .\SHA256SUMS.txt   # compare the hash on the first line with the lin
 
 ```bash
 mkdir -p ~/.local/winbox-mcp && cd ~/.local/winbox-mcp
-curl -fLO https://github.com/arthursyss/winbox-mcp/releases/download/v0.1.0/winbox-mcp
-curl -fLO https://github.com/arthursyss/winbox-mcp/releases/download/v0.1.0/SHA256SUMS.txt
+curl -fLO https://github.com/arthursyss/winbox-mcp/releases/latest/download/winbox-mcp
+curl -fLO https://github.com/arthursyss/winbox-mcp/releases/latest/download/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 chmod +x winbox-mcp
 ./winbox-mcp --version
@@ -221,11 +221,15 @@ Every list tool accepts `profile`, `limit` (default 50, max 1000) and case-insen
 
 ## 7. Native GUI (Phase 6 + login)
 
+![Terminal persistente, Live Log e Chat integrado](docs/screenshots/gui-agent-chat.png)
+
 - **Login screen**: custom geometric emblem (no MikroTik assets), `Connect to`, `Login`, masked `Password`, `remember password`, `Workspace`, `Connect` and `open in new`. Right pane tabs `Saved` (config profiles + saved logins) and `Neighbors` (live MNDP discovery). Click a row to fill the form; double-click to connect. Auth errors show a coral banner without revealing secrets.
 - **Sessions**: top-bar session tabs with green/red/amber status dot, `+` opens the login screen for a new session without closing current ones, RouterOS version badge, green/red connection indicator.
 - **Navigation & tables**: collapsible sidebar tree with menu search (`Interface`, `Bridge`, `IP` → Addresses/Firewall/Routes/DNS/DHCP, `IPv6`, `PPP`, `Routing`, `System`, `Queues`, `Tools`, `Terminal`, `Log`, `Neighbors`); horizontal section tabs; sub-tabs (`Filter Rules`, `NAT`, ...); proportional columns, alternating rows, hover, selection, click-to-sort headers, text filter and **Columns** visibility picker; `running`/`disabled` badges; Actions side panel and status footer.
 - **Core reuse**: GUI calls the exact same `RouterManager` (`query_domain`, `run_command_tool`, `with_client`) as MCP tools on a background Tokio runtime. Custom login credentials become in-memory profiles via `register_runtime_profile` (nothing written to `config.toml` unless you use save options).
-- **Current limit**: GUI table actions are read-only in this phase (`New`, `Enable`, `Disable`, `Remove` do not modify router state). The **Terminal** tab runs commands through `router_run_command` and inherits its safety guards.
+- **Integrated Agent Chat (right-side `Chat` dock)**: native Rust loop — no external process needed — using the exact same 8 tool definitions and `tools::dispatch` core entry point as the MCP server. Providers: **Kimi / Moonshot** (OpenAI-compatible `https://api.moonshot.ai/v1/chat/completions`, [official API docs](https://platform.kimi.ai/docs/api/overview)), **OpenAI**, **OpenRouter**, **Ollama local (no API key needed)** (OpenAI-compatible `/v1/chat/completions` with tool calls) and **Anthropic Claude** (`/v1/messages` native tool-use blocks). Includes multi-round tool execution (up to 8 rounds by default), tool activity bubbles, conversation context, quick prompts (`Resumo rapido`, `Interfaces`, `Rotas/Firewall`), selectable/copyable answers, Enter to send (`Shift+Enter` newline) and Cancel that ignores late replies. Open from the top-bar **Chat** button or CLI `winbox-mcp --chat --chat-prompt "Quais interfaces estao ativas?"`. Base URL and model are saved in `~/.winbox-mcp/chat-settings.toml`, **the API key is never written to disk** — paste it in Config (memory only) or set `MOONSHOT_API_KEY` (or `KIMI_API_KEY`), `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY` in the environment. Without a key the chat tells you how to configure one or use a running Ollama instance with a tool-capable model pulled.
+- **Persistent streaming Terminal + continuous Live Log**: replaces the old one-SSH-connection-per-command model. `New Terminal` reuses **one persistent SSH connection** and opens concurrent **non-PTY `exec` channels** per command: `/ping` keeps streaming rows live while the UI stays responsive and you can issue other commands. **Ctrl+C** aborts only the running exec channels without dropping the SSH connection — the next command answers immediately in the same session. Non-PTY avoids RouterOS interactive ANSI cursor-probe stalls and gives clean plain-text output. Includes Up/Down command history, Reconnect, Clear view and auto-scroll toggle. Sidebar **Log** (or `Live Log ao vivo` inside Terminal) opens a continuous **`/log print follow`** stream (verified on RouterOS 7.24 to emit initial history and stream new entries in real time), with local filter and `Parar live`/`Iniciar live` controls that close/reopen the follow channel so streaming never silently stalls. CLI helpers: `winbox-mcp --profile lab_chr --open-screen terminal --term-cmd "/ping 192.168.23.2"`.
+- **Current limit**: GUI table actions are read-only in this phase (`New`, `Enable`, `Disable`, `Remove` do not modify router state). Interactive shell commands and Live Log use the persistent SSH session manager (`allow_shell = false` in a profile disables them and the safety guards remain active for `router_run_command` in MCP).
 
 ### Themes and Pixel Art
 

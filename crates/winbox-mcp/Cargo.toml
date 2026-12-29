@@ -17,6 +17,7 @@ russh = { version = "0.67.1", default-features = false, features = ["ring", "cip
 thiserror = "2"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
 toml_edit = "0.22.27"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [dev-dependencies]
 serde_json = "1"

@@ -119,7 +119,6 @@ impl TableData {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum FetchTarget {
     Screen(ScreenKind, usize),
-    Terminal(String),
     Probe,
     NeighborsProbe,
     Login {
@@ -299,6 +298,8 @@ pub struct WinboxGuiApp {
     agent_offer: Vec<crate::plugplay::AgentInfo>,
     agent_checked: HashMap<String, bool>,
     agent_results: Vec<String>,
+    chat: crate::chat_panel::ChatPanel,
+    term_panel: crate::terminal_panel::TerminalPanel,
     view: AppView,
     login_host: String,
     login_port: u16,
@@ -328,9 +329,6 @@ pub struct WinboxGuiApp {
     errors: HashMap<(ScreenKind, usize), String>,
     last_action: String,
     last_refresh: HashMap<ScreenKind, Instant>,
-    terminal_input: String,
-    terminal_history: Vec<String>,
-    terminal_running: bool,
 }
 
 impl WinboxGuiApp {
@@ -363,6 +361,8 @@ impl WinboxGuiApp {
         let pre_user = prefill.map(|p| p.username.clone()).unwrap_or_default();
         let pre_pass = prefill.and_then(|p| p.resolve_password().ok()).unwrap_or_default();
         let has_prefill = prefill.is_some();
+        let chat_cfg_path = config_path.clone();
+        let term_rt = rt.clone();
         let mut app = Self {
             manager,
             rt,
@@ -386,6 +386,8 @@ impl WinboxGuiApp {
             agent_offer: Vec::new(),
             agent_checked: HashMap::new(),
             agent_results: Vec::new(),
+            chat: crate::chat_panel::ChatPanel::new(chat_cfg_path),
+            term_panel: crate::terminal_panel::TerminalPanel::new(&term_rt),
             selected_row: None,
             sort_col: HashMap::new(),
             data: HashMap::new(),
@@ -393,9 +395,6 @@ impl WinboxGuiApp {
             errors: HashMap::new(),
             last_action: "Select a saved profile, a neighbor or type an address to connect.".into(),
             last_refresh: HashMap::new(),
-            terminal_input: String::new(),
-            terminal_history: vec!["WinboxMCP Terminal - type a RouterOS command and press Enter.".into()],
-            terminal_running: false,
             view: AppView::Login,
             login_host: pre_host,
             login_port: pre_port,
@@ -448,10 +447,13 @@ impl WinboxGuiApp {
         }
         self.active_screen = screen;
         self.selected_row = None;
+        if screen == ScreenKind::Terminal { self.term_panel.set_kind(crate::term_session::TermKind::Shell); }
+        if screen == ScreenKind::Logs { self.term_panel.set_kind(crate::term_session::TermKind::LiveLog); }
         self.refresh_screen(screen);
     }
 
     fn refresh_screen(&mut self, screen: ScreenKind) {
+        if matches!(screen, ScreenKind::Terminal | ScreenKind::Logs) { return; }
         let profile = self.active_profile();
         let sub = self.subtabs.get(&screen).copied().unwrap_or(0);
         let key = (screen, sub);
@@ -465,22 +467,6 @@ impl WinboxGuiApp {
         rt.spawn(async move {
             let res = fetch_source(&mgr, &profile, screen.source(sub)).await;
             let _ = tx.send(WorkerResult { profile, target: FetchTarget::Screen(screen, sub), result: res });
-        });
-    }
-
-    fn run_terminal(&mut self) {
-        let cmd = self.terminal_input.trim().to_string();
-        if cmd.is_empty() || self.terminal_running { return; }
-        self.terminal_input.clear();
-        self.terminal_running = true;
-        self.last_action = format!("Terminal: {cmd}");
-        let profile = self.active_profile();
-        let mgr = self.manager.clone();
-        let tx = self.tx.clone();
-        let rt = self.rt.clone();
-        rt.spawn(async move {
-            let res = run_cli_table(&mgr, &profile, &cmd, false).await;
-            let _ = tx.send(WorkerResult { profile, target: FetchTarget::Terminal(cmd), result: res });
         });
     }
 
@@ -565,28 +551,6 @@ impl WinboxGuiApp {
                         }
                     }
                 }
-                FetchTarget::Terminal(cmd) => {
-                    self.terminal_running = false;
-                    self.terminal_history.push(format!("> {cmd}"));
-                    match msg.result {
-                        Ok(t) => {
-                            if t.log_lines.is_empty() {
-                                if !t.kv.is_empty() {
-                                    for (k, v) in t.kv { self.terminal_history.push(format!("{k}: {v}")); }
-                                } else if t.rows.is_empty() {
-                                    self.terminal_history.push("(ok, no output)".into());
-                                } else {
-                                    for row in t.rows {
-                                        self.terminal_history.push(row.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("  "));
-                                    }
-                                }
-                            } else {
-                                self.terminal_history.extend(t.log_lines);
-                            }
-                        }
-                        Err(e) => self.terminal_history.push(format!("Error: {}", short_err(&e))),
-                    }
-                }
             }
         }
         ctx.request_repaint_after(Duration::from_millis(180));
@@ -648,6 +612,10 @@ impl WinboxGuiApp {
                 }
                 if ui.add(egui::Button::new(RichText::new("Agents").size(t.font_size - 0.5).color(p.text)).fill(p.panel_bg).corner_radius(CornerRadius::same(t.radius))).on_hover_text("Detect MCP agents and register WinboxMCP (with backups)").clicked() {
                     self.configure_agent_offer(true);
+                }
+                if ui.add(egui::Button::new(RichText::new("Chat").size(t.font_size - 0.5).color(if self.chat.open { p.accent } else { p.text })).fill(if self.chat.open { p.selection } else { p.panel_bg }).corner_radius(CornerRadius::same(t.radius))).on_hover_text("Chat integrado com IA e tools do roteador").clicked() {
+                    self.chat.toggle();
+                    if self.chat.open { self.show_actions = false; }
                 }
 
                 let avail = ui.available_width();
@@ -756,7 +724,8 @@ impl WinboxGuiApp {
                     ui.allocate_ui_with_layout(Vec2::new(avail, 20.0), Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("Live  |  core: RouterManager").size(t.small_font_size).color(p.success));
                         ui.add_space(16.0);
-                        ui.label(RichText::new(format!("{count} items   |   {}", self.active_profile())).size(t.small_font_size).color(p.text_muted));
+                        let count_label = if matches!(self.active_screen, ScreenKind::Terminal | ScreenKind::Logs) { "live session".to_string() } else { format!("{count} items") };
+                        ui.label(RichText::new(format!("{}   |   {}", count_label, self.active_profile())).size(t.small_font_size).color(p.text_muted));
                     });
                 }
             });
@@ -835,9 +804,10 @@ impl WinboxGuiApp {
             ui.add_space(4.0);
             self.render_toolbar(ui);
             let content_height = ui.available_height();
-            let actions_w = if self.show_actions { 165.0 } else { 0.0 };
+            let pane_actions = self.show_actions && !matches!(self.active_screen, ScreenKind::Terminal | ScreenKind::Logs);
+            let actions_w = if pane_actions { 165.0 } else { 0.0 };
             Frame::default().fill(p.window_bg).inner_margin(Margin::symmetric(0, 0)).stroke(Stroke::new(t.border_width, p.border)).show(ui, |ui| {
-                if self.show_actions {
+                if pane_actions {
                     let avail_w = ui.available_width();
                     let left_w = (avail_w - actions_w - 8.0).max(200.0);
                     ui.horizontal_top(|ui| {
@@ -849,6 +819,33 @@ impl WinboxGuiApp {
                 }
             });
         });
+    }
+
+    pub fn queue_chat_prompt(&mut self, text: String) {
+        self.chat.queue_prompt(text);
+    }
+
+    pub fn queue_terminal_command(&mut self, cmd: String) {
+        self.term_panel.queue_command(cmd);
+    }
+
+    pub fn open_chat_panel(&mut self) {
+        self.chat.open = true;
+        self.show_actions = false;
+    }
+
+    pub fn open_named_screen(&mut self, name: &str) {
+        let screen = match name.trim().to_ascii_lowercase().as_str() {
+            "interfaces" | "interface" => ScreenKind::Interfaces,
+            "ip-addresses" | "addresses" | "ipaddresses" => ScreenKind::IpAddresses,
+            "firewall" | "ip-firewall" => ScreenKind::IpFirewall,
+            "routes" => ScreenKind::Routes,
+            "terminal" => ScreenKind::Terminal,
+            "log" | "logs" | "live-log" => ScreenKind::Logs,
+            "resources" | "system-resources" => ScreenKind::SystemResources,
+            _ => return,
+        };
+        self.open_screen(screen);
     }
 
     pub fn configure_agent_offer(&mut self, offer_now: bool) {
@@ -938,6 +935,14 @@ impl WinboxGuiApp {
     fn render_toolbar(&mut self, ui: &mut Ui) {
         let p = self.themes.palette.clone();
         let t = self.themes.current.clone();
+        if matches!(self.active_screen, ScreenKind::Terminal | ScreenKind::Logs) {
+            let profile = self.active_profile();
+            let mgr = self.manager.clone();
+            Frame::default().fill(p.panel_bg).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| self.term_panel.render_controls(ui, &profile, &mgr, &p, &t));
+            });
+            return;
+        }
         Frame::default().fill(p.panel_bg).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let primary = ui.add(egui::Button::new(RichText::new("+ New").color(p.accent_text)).fill(p.accent).stroke(Stroke::NONE).corner_radius(CornerRadius::same(t.radius)));
@@ -991,12 +996,13 @@ impl WinboxGuiApp {
         let p = self.themes.palette.clone();
         let t = self.themes.current.clone();
         let key = (self.active_screen, sub);
+        if matches!(self.active_screen, ScreenKind::Terminal | ScreenKind::Logs) {
+            let profile = self.active_profile();
+            self.term_panel.render_body(ui, &profile, &self.manager, &p, &t);
+            return;
+        }
         if self.show_columns_popup {
             self.render_column_picker(ui);
-        }
-        if self.active_screen == ScreenKind::Terminal {
-            self.render_terminal(ui);
-            return;
         }
         if let Some(err) = self.errors.get(&key) {
             Frame::default().fill(p.panel_bg).inner_margin(Margin::same(14)).stroke(Stroke::new(1.0, p.danger)).show(ui, |ui| {
@@ -1155,26 +1161,6 @@ impl WinboxGuiApp {
             }
           });
         });
-    }
-
-    fn render_terminal(&mut self, ui: &mut Ui) {
-        let p = self.themes.palette.clone();
-        let t = self.themes.current.clone();
-        egui::ScrollArea::vertical().stick_to_bottom(true).max_height(ui.available_height() - 48.0).show(ui, |ui| {
-            for line in &self.terminal_history {
-                ui.add(egui::Label::new(RichText::new(line).font(egui::FontId::monospace(t.font_size)).size(t.font_size).color(p.text)).wrap());
-            }
-            if self.terminal_running { ui.label(RichText::new("Running...").color(p.warning)); }
-        });
-        ui.add_space(4.0);
-        let mut submit = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}>", self.active_profile())).color(p.success).font(egui::FontId::monospace(t.font_size)));
-            let r = ui.add(egui::TextEdit::singleline(&mut self.terminal_input).desired_width(ui.available_width() - 90.0).font(egui::FontId::monospace(t.font_size)).hint_text("/system resource print"));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { submit = true; }
-            if ui.button("Run").clicked() { submit = true; }
-        });
-        if submit { self.run_terminal(); }
     }
 
     fn open_login_new(&mut self) {
@@ -1585,12 +1571,20 @@ impl WinboxGuiApp {
 impl eframe::App for WinboxGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_worker(ui.ctx());
+        self.term_panel.poll();
+        self.chat.poll();
         match self.view {
             AppView::Login => self.render_login(ui),
             AppView::Session => {
                 self.render_topbar(ui);
                 self.render_footer(ui);
                 self.render_sidebar(ui);
+                let profile = self.active_profile();
+                let mgr = self.manager.clone();
+                let rt = self.rt.clone();
+                let pal = self.themes.palette.clone();
+                let th = self.themes.current.clone();
+                self.chat.render_panel(ui, mgr, rt, profile, &pal, &th);
                 self.render_main(ui);
             }
         }
