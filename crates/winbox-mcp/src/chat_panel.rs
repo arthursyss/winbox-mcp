@@ -1,5 +1,5 @@
 use crate::agent_chat::{
-    chat_presets, load_chat_settings, resolve_api_key, run_turn, save_chat_settings, ChatItem, ChatSettings, ChatUpdate,
+    chat_presets, load_chat_settings, locate_kimi_cli, resolve_api_key, run_turn, save_chat_settings, ApiStyle, ChatItem, ChatSettings, ChatUpdate,
 };
 use crate::router::RouterManager;
 use crate::theme::{Palette, Theme};
@@ -24,6 +24,7 @@ pub struct ChatPanel {
     inflight_prompt: String,
     input: String,
     pending_prompt: Option<String>,
+    task: Option<tokio::task::JoinHandle<()>>,
     tx: mpsc::UnboundedSender<ChatUpdate>,
     rx: mpsc::UnboundedReceiver<ChatUpdate>,
 }
@@ -39,7 +40,7 @@ impl ChatPanel {
             api_key: String::new(),
             settings_open: false,
             config_file,
-            items: vec![ChatItem::Info("Chat integrado do WinboxMCP: pergunto em linguagem natural e consulto o roteador usando as mesmas tools MCP do core. Configure a chave em Config ou use Ollama local sem chave.".into())],
+            items: vec![ChatItem::Info("Chat integrado do WinboxMCP. Padrao: Kimi CLI instalado neste PC (usa seu login OAuth de ~/.kimi-code, sem pedir API key). Tambem da para usar Kimi API, OpenAI, Anthropic ou Ollama local em Config.".into())],
             context: Vec::new(),
             context_preset,
             busy: false,
@@ -47,6 +48,7 @@ impl ChatPanel {
             inflight_prompt: String::new(),
             input: String::new(),
             pending_prompt: None,
+            task: None,
             tx,
             rx,
         }
@@ -72,6 +74,7 @@ impl ChatPanel {
                 ChatUpdate::Done { epoch, context, error } => {
                     if epoch != self.epoch { continue; }
                     self.busy = false;
+                    self.task = None;
                     match error {
                         None => self.context = context,
                         Some(e) => {
@@ -92,8 +95,9 @@ impl ChatPanel {
 
     fn cancel(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        if let Some(task) = self.task.take() { task.abort(); }
         self.busy = false;
-        self.items.push(ChatItem::Info("Cancelado localmente (a resposta tardia desta rodada sera ignorada).".into()));
+        self.items.push(ChatItem::Info("Cancelado: processo do agente interrompido.".into()));
     }
 
     fn send_text(&mut self, text: String, mgr: Arc<RouterManager>, rt: Arc<Runtime>, profile: String) {
@@ -113,7 +117,7 @@ impl ChatPanel {
         let key = self.api_key.clone();
         let context = self.context.clone();
         let tx = self.tx.clone();
-        rt.spawn(run_turn(settings, key, profile, clean, context, epoch, mgr, tx));
+        self.task = Some(rt.spawn(run_turn(settings, key, profile, clean, context, epoch, mgr, tx)));
     }
 
     pub fn render_panel(&mut self, ui: &mut Ui, mgr: Arc<RouterManager>, rt: Arc<Runtime>, profile: String, pal: &Palette, theme: &Theme) {
@@ -136,6 +140,8 @@ impl ChatPanel {
                         ui.allocate_ui_with_layout(Vec2::new(avail, 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("x").on_hover_text("Fechar chat").clicked() { close_panel = true; }
                             if ui.button("Limpar").on_hover_text("Limpar conversa e contexto").clicked() {
+                                if let Some(task) = self.task.take() { task.abort(); }
+                                self.busy = false;
                                 self.context.clear();
                                 self.items.clear();
                                 self.items.push(ChatItem::Info("Conversa limpa.".into()));
@@ -159,17 +165,31 @@ impl ChatPanel {
                                         self.context.clear();
                                         self.context_preset = self.settings.preset.clone();
                                     }
-                                    if pr.key == "ollama" { self.settings_open = false; }
+                                    if pr.key == "ollama" || pr.key == "kimi-cli" { self.settings_open = false; }
                                 }
                             }
                         });
-                    let has_key = !resolve_api_key(&self.api_key, &self.settings).is_empty();
-                    let local_no_key = self.settings.preset == "ollama" || (self.settings.base_url.contains("127.0.0.1") || self.settings.base_url.contains("localhost"));
-                    let (st, col) = if has_key || local_no_key { ("pronto".to_string(), p.success) } else { ("sem chave".to_string(), p.warning) };
-                    ui.label(RichText::new(st).color(col).size(t.small_font_size));
+                    if self.settings.style == ApiStyle::KimiCli {
+                        let (st, col) = match locate_kimi_cli() {
+                            Ok(_) => ("login local".to_string(), p.success),
+                            Err(_) => ("CLI nao achado".to_string(), p.warning),
+                        };
+                        ui.label(RichText::new(st).color(col).size(t.small_font_size));
+                    } else {
+                        let has_key = !resolve_api_key(&self.api_key, &self.settings).is_empty();
+                        let local_no_key = self.settings.preset == "ollama" || (self.settings.base_url.contains("127.0.0.1") || self.settings.base_url.contains("localhost"));
+                        let (st, col) = if has_key || local_no_key { ("pronto".to_string(), p.success) } else { ("sem chave".to_string(), p.warning) };
+                        ui.label(RichText::new(st).color(col).size(t.small_font_size));
+                    }
                 });
 
-                if self.settings_open {
+                if self.settings.style == ApiStyle::KimiCli {
+                    Frame::default().fill(p.panel_bg).inner_margin(Margin::symmetric(8, 5)).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(t.radius)).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new("Usa o Kimi Code CLI instalado e seu login OAuth de ~/.kimi-code (sem API key). Tools via mcp.json global; memoria da conversa pela sessao -S do CLI. Configure o MCP winbox com 'Agents' ou no ~/.kimi-code/mcp.json.").size(t.small_font_size).color(p.text_muted)).wrap());
+                    });
+                }
+
+                if self.settings_open && self.settings.style != ApiStyle::KimiCli {
                     Frame::default().fill(p.panel_bg).inner_margin(Margin::symmetric(8, 6)).stroke(Stroke::new(1.0, p.border)).corner_radius(CornerRadius::same(t.radius)).show(ui, |ui| {
                         ui.label(RichText::new(format!("Perfil ativo no chat: {} (tools recebem esse profile por padrão)", profile)).size(t.small_font_size).color(p.accent));
                         ui.add(egui::TextEdit::singleline(&mut self.settings.base_url).hint_text("Base URL (.../v1)").desired_width(ui.available_width()));
@@ -247,7 +267,8 @@ impl ChatPanel {
                         if ui.button("Cancelar").clicked() { self.cancel(); }
                     });
                 } else {
-                    ui.label(RichText::new("Enter envia | Shift+Enter quebra linha | chave só em memória").size(t.small_font_size - 1.5).color(p.text_muted));
+                    let hint = if self.settings.style == ApiStyle::KimiCli { "Enter envia | Shift+Enter quebra linha | Kimi CLI OAuth (~/.kimi-code)" } else { "Enter envia | Shift+Enter quebra linha | chave só em memória" };
+                    ui.label(RichText::new(hint).size(t.small_font_size - 1.5).color(p.text_muted));
                 }
 
                 ui.add_space(4.0);

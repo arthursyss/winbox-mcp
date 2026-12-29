@@ -92,7 +92,13 @@ def main() -> None:
         proc.stdin.flush()
         tools = call({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, 2)["tools"]
         names = sorted(t["name"] for t in tools)
-        assert len(names) == 8 and "router_get_interfaces" in names and "router_run_command" in names, names
+        expected = {
+            "router_list_profiles", "router_list_neighbors", "router_get_interfaces",
+            "router_get_routes", "router_get_firewall_rules", "router_get_pppoe_active",
+            "router_get_dhcp_leases", "router_run_command",
+            "router_add_item", "router_update_item", "router_remove_item",
+        }
+        assert len(names) == 11 and expected.issubset(set(names)), names
         prof = call({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "router_list_profiles", "arguments": {}}}, 3)
         sc = prof.get("structuredContent") or {}
         assert sc.get("configured") is True, sc

@@ -4,6 +4,7 @@
 pub mod agent_chat;
 pub mod chat_panel;
 pub mod config;
+pub mod crud_dialog;
 pub mod gui;
 pub mod plugplay;
 pub mod theme;

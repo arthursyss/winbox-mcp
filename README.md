@@ -197,7 +197,7 @@ allow_dangerous_commands = false
 
 ---
 
-## 6. MCP tools (8)
+## 6. MCP tools (11)
 
 | Tool | What it does | Notable arguments |
 | --- | --- | --- |
@@ -209,11 +209,14 @@ allow_dangerous_commands = false
 | `router_get_pppoe_active` | Active PPP/PPPoE sessions | `limit`, `contains` |
 | `router_get_dhcp_leases` | DHCP server leases | `limit`, `contains` |
 | `router_run_command` | RouterOS CLI over SSH exec, structured `stdout`/`stderr`/`exit_status` | `command` (required), `timeout_secs` |
+| `router_add_item` | Create a configuration item via M2 `CMD_ADDOBJ` (`handler_title` such as `Bridge`, or `path`) | `fields` (required), `path` or `handler_title` |
+| `router_update_item` | Update items via M2 `CMD_SETOBJ` (`{"disabled": true}` or `{"comment": "..."}`) | `item_ids` and `fields` (required), `path` or `handler_title` |
+| `router_remove_item` | Remove items via M2 `CMD_REMOVEOBJ` — **refuses without explicit confirmation** | `item_ids` (required), `confirm: true` (required), `path` or `handler_title` |
 
 Every list tool accepts `profile`, `limit` (default 50, max 1000) and case-insensitive `contains`. Results return both `structuredContent` and pretty JSON text. Failures return `isError: true` with structured `{kind, message, hint}` (`config`, `profile`, `connection`, `auth`, `permission`, `timeout`, `protocol`, `ssh`, ...).
 
 **Safety defaults:**
-- All M2 domain queries are read-only (`CMD_GETALL`).
+- M2 read tools are read-only (`CMD_GETALL`); the three write tools above explicitly modify configuration (`router_remove_item` never touches the router unless `confirm` is boolean `true`).
 - `router_run_command` blocks `reset-configuration`, `reboot`, `shutdown`, `halt` and `system package uninstall` unless `allow_dangerous_commands = true` is explicitly set in the profile.
 - Profiles can set `allow_shell = false` to disable shell execution completely.
 
@@ -221,15 +224,16 @@ Every list tool accepts `profile`, `limit` (default 50, max 1000) and case-insen
 
 ## 7. Native GUI (Phase 6 + login)
 
-![Terminal persistente, Live Log e Chat integrado](docs/screenshots/gui-agent-chat.png)
+![Terminal persistente, Live Log e Chat integrado](docs/screenshots/gui-kimi-cli-chat.jpg)
 
 - **Login screen**: custom geometric emblem (no MikroTik assets), `Connect to`, `Login`, masked `Password`, `remember password`, `Workspace`, `Connect` and `open in new`. Right pane tabs `Saved` (config profiles + saved logins) and `Neighbors` (live MNDP discovery). Click a row to fill the form; double-click to connect. Auth errors show a coral banner without revealing secrets.
 - **Sessions**: top-bar session tabs with green/red/amber status dot, `+` opens the login screen for a new session without closing current ones, RouterOS version badge, green/red connection indicator.
 - **Navigation & tables**: collapsible sidebar tree with menu search (`Interface`, `Bridge`, `IP` → Addresses/Firewall/Routes/DNS/DHCP, `IPv6`, `PPP`, `Routing`, `System`, `Queues`, `Tools`, `Terminal`, `Log`, `Neighbors`); horizontal section tabs; sub-tabs (`Filter Rules`, `NAT`, ...); proportional columns, alternating rows, hover, selection, click-to-sort headers, text filter and **Columns** visibility picker; `running`/`disabled` badges; Actions side panel and status footer.
 - **Core reuse**: GUI calls the exact same `RouterManager` (`query_domain`, `run_command_tool`, `with_client`) as MCP tools on a background Tokio runtime. Custom login credentials become in-memory profiles via `register_runtime_profile` (nothing written to `config.toml` unless you use save options).
-- **Integrated Agent Chat (right-side `Chat` dock)**: native Rust loop — no external process needed — using the exact same 8 tool definitions and `tools::dispatch` core entry point as the MCP server. Providers: **Kimi / Moonshot** (OpenAI-compatible `https://api.moonshot.ai/v1/chat/completions`, [official API docs](https://platform.kimi.ai/docs/api/overview)), **OpenAI**, **OpenRouter**, **Ollama local (no API key needed)** (OpenAI-compatible `/v1/chat/completions` with tool calls) and **Anthropic Claude** (`/v1/messages` native tool-use blocks). Includes multi-round tool execution (up to 8 rounds by default), tool activity bubbles, conversation context, quick prompts (`Resumo rapido`, `Interfaces`, `Rotas/Firewall`), selectable/copyable answers, Enter to send (`Shift+Enter` newline) and Cancel that ignores late replies. Open from the top-bar **Chat** button or CLI `winbox-mcp --chat --chat-prompt "Quais interfaces estao ativas?"`. Base URL and model are saved in `~/.winbox-mcp/chat-settings.toml`, **the API key is never written to disk** — paste it in Config (memory only) or set `MOONSHOT_API_KEY` (or `KIMI_API_KEY`), `OPENAI_API_KEY`, `OPENROUTER_API_KEY` or `ANTHROPIC_API_KEY` in the environment. Without a key the chat tells you how to configure one or use a running Ollama instance with a tool-capable model pulled.
+- **Real CRUD tables (WinBox M2 writes, same core as MCP)**: on the map-backed screens — `Interfaces`, `Bridge`, `IP → Addresses`, `IP → Firewall` (`Filter Rules` and `NAT` sub-tabs), `IP → Routes` and `IP → DHCP Leases` — the toolbar works like WinBox 4: `+ New` opens a schema-driven form (fields from `.jg` schema via `schema_fields_for_map`) with `Cancel`, `Apply` (keeps dialog open, greys out until dirty, modified labels turn blue) and `OK`; double-click a row (or `Properties` in Actions / right-click menu) opens `Properties` pre-filled; single-click selects (blue highlight, footer `[x] n selected`), **Ctrl+click** multi-selects, right-click opens the contextual menu (`Properties`, `Comment`, `Enable`, `Disable`, `Remove`, `Table settings`); `Enable` and `Disable` are both enabled when rows are selected, `Comment` edits comment(s) in bulk, and `Remove` shows a `Confirmation needed` modal (`Do not ask again` option) before calling `remove_map_items`. Success and router errors appear both in toasts (bottom-right, WinBox style) and inside the dialog without closing on error, and tables auto-refresh after writes. Read-only/KV screens (`Resources`, `Clock`, `Log`, `Connections`, non-main sub-tabs) keep `New` disabled with an explanatory tooltip. Limitations of schema-driven forms: enum fields (`chain`, `action`) offer common presets but optional reference fields (for example numeric `interface` reference IDs on IP Addresses) are plain inputs; Bridge CRUD and payload flow are live-tested on RouterOS 7.24.
+- **Integrated Agent Chat (right-side `Chat` dock)**: default provider is now **Kimi CLI (login do PC)** — launches your locally installed Kimi Code CLI (`node .../@moonshot-ai/kimi-code/dist/main.mjs -p --stdin --output-format stream-json`, docs: [getting started](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html), [kimi command](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html)) reusing the OAuth login in `~/.kimi-code` and the `mcp.json` server registrations, so **no API key is needed**. Multi-turn memory uses a dedicated Kimi CLI session (`-S <session_id>` parsed from `session.resume_hint` stream-json events); it never hijacks `-c` from your interactive terminal. **Cancel** aborts the child process (`kill_on_drop`), and switching to `Limpar` also resets the session. The status chip shows green `login local` when the CLI is found, or `CLI nao achado` if you need `npm install -g @moonshot-ai/kimi-code` (Node ≥ 22.19). Also available via the dropdown: native HTTP API loop with the exact same tool definitions and `tools::dispatch` core entry point as the MCP server (**Kimi / Moonshot API**, **OpenAI**, **OpenRouter**, **Ollama local (no API key needed)** and **Anthropic Claude**), multi-round tool calls, quick prompts, selectable/copyable answers and memory-only API key (never saved to disk; Base URL/model saved in `~/.winbox-mcp/chat-settings.toml`). Open from the top-bar **Chat** button or CLI `winbox-mcp --chat --chat-prompt "Quais interfaces estao ativas?"`.
 - **Persistent streaming Terminal + continuous Live Log**: replaces the old one-SSH-connection-per-command model. `New Terminal` reuses **one persistent SSH connection** and opens concurrent **non-PTY `exec` channels** per command: `/ping` keeps streaming rows live while the UI stays responsive and you can issue other commands. **Ctrl+C** aborts only the running exec channels without dropping the SSH connection — the next command answers immediately in the same session. Non-PTY avoids RouterOS interactive ANSI cursor-probe stalls and gives clean plain-text output. Includes Up/Down command history, Reconnect, Clear view and auto-scroll toggle. Sidebar **Log** (or `Live Log ao vivo` inside Terminal) opens a continuous **`/log print follow`** stream (verified on RouterOS 7.24 to emit initial history and stream new entries in real time), with local filter and `Parar live`/`Iniciar live` controls that close/reopen the follow channel so streaming never silently stalls. CLI helpers: `winbox-mcp --profile lab_chr --open-screen terminal --term-cmd "/ping 192.168.23.2"`.
-- **Current limit**: GUI table actions are read-only in this phase (`New`, `Enable`, `Disable`, `Remove` do not modify router state). Interactive shell commands and Live Log use the persistent SSH session manager (`allow_shell = false` in a profile disables them and the safety guards remain active for `router_run_command` in MCP).
+- **Shell safety**: Interactive shell commands and Live Log use the persistent SSH session manager (`allow_shell = false` in a profile disables them and the safety guards remain active for `router_run_command` in MCP). `New`/`Properties`/`Enable`/`Disable`/`Remove` write through `add_map_item`/`update_map_items`/`remove_map_items` on `RouterManager` — the exact functions behind the three write MCP tools.
 
 ### Themes and Pixel Art
 
@@ -287,7 +291,7 @@ python scripts/smoke_mcp.py target/release/winbox-mcp --no-stdio-flag
 
 Repository layout:
 - `crates/winbox-protocol` — clean-room protocol crate (`#![forbid(unsafe_code)]`): EC-SRP5, AES/HMAC, framing, M2 TLV, `.jg` parser, MNDP.
-- `crates/winbox-mcp` — `RouterManager`, MCP stdio server, 8 tools, SSH exec, TOML themes, `egui` GUI and `plugplay` registration.
+- `crates/winbox-mcp` — `RouterManager`, MCP stdio server, 11 tools, SSH exec, TOML themes, `egui` GUI and `plugplay` registration.
 - `scripts/` — static artifact verifier, MCP smoke client, guarded publish helper.
 - `docs/` — [`PROTOCOL.md`](docs/PROTOCOL.md), [`protocol-test-vectors.json`](docs/protocol-test-vectors.json), [`WINBOX4-VISUAL-REFERENCE.md`](docs/WINBOX4-VISUAL-REFERENCE.md) and demo GIFs/screenshots of our GUI.
 

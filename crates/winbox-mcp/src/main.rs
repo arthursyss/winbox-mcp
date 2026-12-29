@@ -60,6 +60,7 @@ struct Cli {
     profile: Option<String>,
     login_tab: Option<String>,
     open_screen: Option<String>,
+    open_new: bool,
     chat_open: bool,
     term_cmd: Option<String>,
     chat_prompt: Option<String>,
@@ -72,7 +73,7 @@ struct Cli {
 }
 
 fn parse_args() -> Result<Cli, String> {
-    let mut cli = Cli { stdio: false, gui: false, config: None, theme: None, profile: None, login_tab: None, open_screen: None, chat_open: false, term_cmd: None, chat_prompt: None, setup: false, yes: false, detect_agents: false, install: Vec::new(), help: false, version: false };
+    let mut cli = Cli { stdio: false, gui: false, config: None, theme: None, profile: None, login_tab: None, open_screen: None, open_new: false, chat_open: false, term_cmd: None, chat_prompt: None, setup: false, yes: false, detect_agents: false, install: Vec::new(), help: false, version: false };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -83,6 +84,7 @@ fn parse_args() -> Result<Cli, String> {
             "--profile" => cli.profile = Some(args.next().ok_or("--profile requires a profile name")?),
             "--login-tab" => cli.login_tab = Some(args.next().ok_or("--login-tab requires saved or neighbors")?),
             "--open-screen" => cli.open_screen = Some(args.next().ok_or("--open-screen requires a screen name")?),
+            "--open-new" => cli.open_new = true,
             "--chat" => cli.chat_open = true,
             "--term-cmd" => cli.term_cmd = Some(args.next().ok_or("--term-cmd requires a command string")?),
             "--chat-prompt" => cli.chat_prompt = Some(args.next().ok_or("--chat-prompt requires a question")?),
@@ -121,6 +123,7 @@ fn print_help() {
     println!("  --login-tab saved|neighbors          GUI: initial tab on the login screen");
     println!("  --open-screen <section>              GUI: open section after auto-connect (interfaces, terminal, log, firewall...)");
     println!("  --chat                               GUI: open the integrated AI agent chat dock");
+    println!("  --open-new                           GUI: open the New item dialog for the opened section");
     println!("  -h, --help                           Show this help (no files created)");
     println!("  -V, --version                        Show version (no files created)");
 }
@@ -138,7 +141,7 @@ fn run_stdio_server(config_path: PathBuf) -> i32 {
     }
 }
 
-fn run_gui(config_path: PathBuf, theme: Option<String>, profile: Option<String>, login_tab: Option<String>, open_screen: Option<String>, chat_open: bool, term_cmd: Option<String>, chat_prompt: Option<String>, offer_setup: bool) -> Result<(), String> {
+fn run_gui(config_path: PathBuf, theme: Option<String>, profile: Option<String>, login_tab: Option<String>, open_screen: Option<String>, chat_open: bool, term_cmd: Option<String>, chat_prompt: Option<String>, offer_setup: bool, open_new: bool) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("WinboxMCP")
@@ -161,6 +164,7 @@ fn run_gui(config_path: PathBuf, theme: Option<String>, profile: Option<String>,
             app.configure_agent_offer(offer_setup);
             if let Some(sec) = open_screen.as_deref() { app.open_named_screen(sec); }
             if chat_open { app.open_chat_panel(); }
+            if open_new { app.open_crud_new(); }
             if let Some(cmd) = term_cmd { if open_screen.is_none() { app.open_named_screen("terminal"); } app.queue_terminal_command(cmd); }
             if let Some(p) = chat_prompt { app.queue_chat_prompt(p); }
             Ok(Box::new(app))
@@ -259,7 +263,7 @@ fn main() {
 
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
-    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_gui(config_path.clone(), cli.theme.clone(), cli.profile.clone(), cli.login_tab.clone(), cli.open_screen.clone(), cli.chat_open, cli.term_cmd.clone(), cli.chat_prompt.clone(), created_config)));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_gui(config_path.clone(), cli.theme.clone(), cli.profile.clone(), cli.login_tab.clone(), cli.open_screen.clone(), cli.chat_open, cli.term_cmd.clone(), cli.chat_prompt.clone(), created_config, cli.open_new)));
     std::panic::set_hook(prev);
     let outcome = match caught {
         Ok(r) => r,

@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(r1["result"]["serverInfo"]["name"], "winbox-mcp");
         assert_eq!(r1["result"]["protocolVersion"], "2024-11-05");
         let r2 = read_matching(&mut inbox, &mut cr, &mut pending, 2).await;
-        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(r2["result"]["tools"].as_array().unwrap().len(), 11);
         let r3 = read_matching(&mut inbox, &mut cr, &mut pending, 3).await;
         assert_eq!(r3["result"]["isError"], false);
         let text3 = r3["result"]["content"][0]["text"].as_str().unwrap();

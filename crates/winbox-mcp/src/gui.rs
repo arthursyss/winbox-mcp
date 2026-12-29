@@ -1,5 +1,6 @@
 use crate::config::ProfileConfig;
-use crate::router::{Domain, RouterManager};
+use crate::crud_dialog::{self, CommentDialogState, ConfirmRemoveState, CrudDialog, CrudDialogAction, CrudMode};
+use crate::router::{Domain, FormFieldSpec, RouterManager};
 use crate::theme::{apply_theme, Palette, Theme, ThemeManager};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,19 @@ impl ScreenKind {
     }
 
     fn source(self, subtab: usize) -> Source {
+        if let Some((_, path, cache_label)) = map_binding_for(self, subtab) {
+            let fallback = match (self, subtab) {
+                (Self::Interfaces, _) => "/interface print terse",
+                (Self::IpAddresses, _) => "/ip address print terse",
+                (Self::IpFirewall, 1) => "/ip firewall nat print terse",
+                (Self::IpFirewall, _) => "/ip firewall filter print terse",
+                (Self::Routes, _) => "/ip route print terse",
+                (Self::DhcpLeases, _) => "/ip dhcp-server lease print terse",
+                (Self::Bridge, _) => "/interface bridge print terse",
+                _ => "",
+            };
+            return Source::Map { path, cache_label, fallback };
+        }
         match self {
             Self::Interfaces => Source::Cli("/interface print terse"),
             Self::IpAddresses => Source::Cli("/ip address print terse"),
@@ -79,10 +93,10 @@ impl ScreenKind {
             }),
             Self::Routes => Source::Cli(match subtab { 1 => "/routing rule print terse", _ => "/ip route print terse" }),
             Self::IpDns => Source::KvCli("/ip dns print"),
-            Self::DhcpLeases => Source::Domain(Domain::DhcpLeases, "/ip dhcp-server lease print terse"),
+            Self::DhcpLeases => Source::Cli("/ip dhcp-server lease print terse"),
             Self::Ipv6Addresses => Source::Cli("/ipv6 address print terse"),
             Self::Pppoe => Source::Domain(Domain::PppoeActive, "/ppp active print terse"),
-            Self::Bridge => Source::Cli(match subtab { 1 => "/interface bridge port print terse", _ => "/interface bridge print terse" }),
+            Self::Bridge => Source::Cli("/interface bridge port print terse"),
             Self::SystemResources => Source::KvCli("/system resource print"),
             Self::Identity => Source::KvCli("/system identity print"),
             Self::Clock => Source::KvCli("/system clock print"),
@@ -94,9 +108,23 @@ impl ScreenKind {
     }
 }
 
-#[derive(Clone, Copy)]
+pub fn map_binding_for(screen: ScreenKind, sub: usize) -> Option<(&'static str, Vec<u32>, &'static str)> {
+    match (screen, sub) {
+        (ScreenKind::Interfaces, 0) => Some(("Interface", vec![20, 0], "winbox_gui_interfaces")),
+        (ScreenKind::Bridge, 0) => Some(("Bridge", vec![20, 0], "Bridge")),
+        (ScreenKind::IpAddresses, 0) => Some(("IP Address", vec![20, 1], "winbox_gui_ip_addresses")),
+        (ScreenKind::IpFirewall, 0) => Some(("Firewall Filter", vec![20, 3], "winbox_gui_firewall_rules")),
+        (ScreenKind::IpFirewall, 1) => Some(("NAT Rule", vec![20, 5], "winbox_gui_nat_rules")),
+        (ScreenKind::Routes, 0) => Some(("Route", vec![44, 21], "winbox_gui_routes")),
+        (ScreenKind::DhcpLeases, 0) => Some(("DHCP Lease", vec![23, 1], "winbox_gui_dhcp_leases")),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
 enum Source {
     Domain(Domain, &'static str),
+    Map { path: Vec<u32>, cache_label: &'static str, fallback: &'static str },
     Cli(&'static str),
     KvCli(&'static str),
     LogCli(&'static str),
@@ -135,6 +163,11 @@ struct WorkerResult {
     profile: String,
     target: FetchTarget,
     result: Result<TableData, String>,
+}
+
+enum CrudWorkerMsg {
+    Schema { cache_label: &'static str, result: Result<Vec<FormFieldSpec>, String> },
+    Done { from_dialog: bool, label: String, keep_open: bool, result: Result<String, String> },
 }
 
 struct SessionTab {
@@ -323,6 +356,17 @@ pub struct WinboxGuiApp {
     saved_logins: Vec<SavedLogin>,
     saved_path: PathBuf,
     selected_row: Option<usize>,
+    selected_ids: BTreeSet<u64>,
+    filter_column: HashMap<ScreenKind, Option<String>>,
+    crud_tx: mpsc::UnboundedSender<CrudWorkerMsg>,
+    crud_rx: mpsc::UnboundedReceiver<CrudWorkerMsg>,
+    crud_dialog: Option<CrudDialog>,
+    confirm_remove: Option<ConfirmRemoveState>,
+    comment_dialog: Option<CommentDialogState>,
+    skip_remove_confirm: bool,
+    crud_busy: bool,
+    toast: Option<(String, bool, Instant)>,
+    ctx_menu: Option<(egui::Pos2, usize)>,
     sort_col: HashMap<ScreenKind, (String, bool)>,
     data: HashMap<(ScreenKind, usize), TableData>,
     loading: BTreeSet<(ScreenKind, usize)>,
@@ -340,6 +384,7 @@ impl WinboxGuiApp {
         apply_theme(&cc.egui_ctx, &themes.current);
         let last_theme_name = themes.current.name.clone();
         let (tx, rx) = mpsc::unbounded_channel();
+        let (crud_tx, crud_rx) = mpsc::unbounded_channel();
         let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime"));
         let mut profiles = BTreeMap::new();
         let mut default_name = String::new();
@@ -389,6 +434,17 @@ impl WinboxGuiApp {
             chat: crate::chat_panel::ChatPanel::new(chat_cfg_path),
             term_panel: crate::terminal_panel::TerminalPanel::new(&term_rt),
             selected_row: None,
+            selected_ids: BTreeSet::new(),
+            filter_column: HashMap::new(),
+            crud_tx,
+            crud_rx,
+            crud_dialog: None,
+            confirm_remove: None,
+            comment_dialog: None,
+            skip_remove_confirm: false,
+            crud_busy: false,
+            toast: None,
+            ctx_menu: None,
             sort_col: HashMap::new(),
             data: HashMap::new(),
             loading: BTreeSet::new(),
@@ -426,7 +482,9 @@ impl WinboxGuiApp {
     }
 
     fn active_profile(&self) -> String {
-        self.sessions.get(self.active_session).map(|s| s.profile.clone()).unwrap_or_else(|| "default".into())
+        self.sessions.get(self.active_session).map(|s| s.profile.clone()).unwrap_or_else(|| {
+            self.login_base_profile.clone().or_else(|| self.profiles.keys().next().cloned()).unwrap_or_else(|| "default".into())
+        })
     }
 
     fn probe_session(&mut self, idx: usize) {
@@ -447,9 +505,169 @@ impl WinboxGuiApp {
         }
         self.active_screen = screen;
         self.selected_row = None;
+        self.selected_ids.clear();
+        self.ctx_menu = None;
         if screen == ScreenKind::Terminal { self.term_panel.set_kind(crate::term_session::TermKind::Shell); }
         if screen == ScreenKind::Logs { self.term_panel.set_kind(crate::term_session::TermKind::LiveLog); }
         self.refresh_screen(screen);
+    }
+
+    pub fn open_crud_new(&mut self) {
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        let Some((label, path, cache_label)) = map_binding_for(self.active_screen, sub) else {
+            self.last_action = format!("New via M2 disponivel em Interfaces, Bridge, IP Addresses, Firewall Filter, Routes e DHCP Leases (aba {}", self.active_screen.title());
+            self.toast = Some(("Esta tela usa consulta somente leitura (KV/CLI); use uma aba configuravel para New.".into(), true, Instant::now()));
+            return;
+        };
+        let profile = self.active_profile();
+        let mgr = self.manager.clone();
+        let tx = self.crud_tx.clone();
+        self.crud_dialog = Some(CrudDialog::for_new(label, cache_label, path.clone()));
+        self.last_action = format!("Opening New {label} dialog...");
+        self.rt.spawn(async move {
+            let res = mgr.schema_fields_for_map(Some(&profile), path, cache_label).await.map_err(|e| e.message);
+            let _ = tx.send(CrudWorkerMsg::Schema { cache_label, result: res });
+        });
+    }
+
+    fn open_crud_properties(&mut self, row: &BTreeMap<String, String>) {
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        let Some((label, path, cache_label)) = map_binding_for(self.active_screen, sub) else {
+            self.last_action = "Properties M2 nao disponivel nesta aba.".into();
+            return;
+        };
+        let Some(id_num) = row.get("id").and_then(|s| s.trim().parse::<u64>().ok()) else {
+            self.toast = Some(("Item sem id M2 (tela em fallback CLI); Refresh e tente de novo.".into(), true, Instant::now()));
+            return;
+        };
+        let item_label = row.get("name").or_else(|| row.get("address")).or_else(|| row.get("dst_address")).or_else(|| row.get("chain")).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| format!("#{id_num}"));
+        let profile = self.active_profile();
+        let mgr = self.manager.clone();
+        let tx = self.crud_tx.clone();
+        self.crud_dialog = Some(CrudDialog::for_properties(label, cache_label, path.clone(), vec![json!(id_num)], item_label, row));
+        self.rt.spawn(async move {
+            let res = mgr.schema_fields_for_map(Some(&profile), path, cache_label).await.map_err(|e| e.message);
+            let _ = tx.send(CrudWorkerMsg::Schema { cache_label, result: res });
+        });
+    }
+
+    fn spawn_map_update(&mut self, ids: Vec<Json>, fields: Json, label: String, from_dialog: bool) {
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        let Some((_, path, cache_label)) = map_binding_for(self.active_screen, sub) else {
+            self.toast = Some(("Esta aba nao tem mapa M2 para escrita.".into(), true, Instant::now()));
+            return;
+        };
+        if ids.is_empty() { return; }
+        self.crud_busy = true;
+        self.last_action = format!("{label} ({} item(s))...", if from_dialog { "Saving" } else { label.as_str() });
+        let profile = self.active_profile();
+        let mgr = self.manager.clone();
+        let tx = self.crud_tx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.update_map_items(Some(&profile), path, cache_label, &ids, &fields).await
+                .map(|v| format!("{} item(s) atualizado(s)", v.get("count").and_then(Json::as_u64).unwrap_or(0)))
+                .map_err(|e| e.message);
+            let _ = tx.send(CrudWorkerMsg::Done { from_dialog, label, keep_open: false, result: res });
+        });
+    }
+
+    fn spawn_dialog_save(&mut self, keep_open: bool, payload: Json) {
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        let Some((_, path, cache_label)) = map_binding_for(self.active_screen, sub) else { return; };
+        if payload.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+            if let Some(d) = &mut self.crud_dialog {
+                d.busy = false;
+                if !keep_open { d.should_close = true; }
+            }
+            return;
+        }
+        if let Some(d) = &mut self.crud_dialog {
+            d.begin_save(keep_open);
+        }
+        let profile = self.active_profile();
+        let mgr = self.manager.clone();
+        let tx = self.crud_tx.clone();
+        let mode_is_new = self.crud_dialog.as_ref().map(|d| d.mode == CrudMode::New).unwrap_or(true);
+        let item_ids = self.crud_dialog.as_ref().map(|d| d.item_ids.clone()).unwrap_or_default();
+        let path_in = self.crud_dialog.as_ref().map(|d| d.path.clone()).unwrap_or(path);
+        self.rt.spawn(async move {
+            let res = if mode_is_new {
+                mgr.add_map_item(Some(&profile), path_in, cache_label, &payload).await.map(|_| "Item criado no roteador".to_string()).map_err(|e| e.message)
+            } else {
+                mgr.update_map_items(Some(&profile), path_in, cache_label, &item_ids, &payload).await.map(|_| "Alteracoes aplicadas".to_string()).map_err(|e| e.message)
+            };
+            let _ = tx.send(CrudWorkerMsg::Done { from_dialog: true, label: if mode_is_new { "Created".into() } else { "Saved".into() }, keep_open, result: res });
+        });
+    }
+
+    fn start_remove_flow(&mut self, ids: Vec<Json>, summary: String, force_prompt: bool) {
+        if ids.is_empty() { return; }
+        if self.skip_remove_confirm && !force_prompt {
+            let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+            if let Some((_, path, _)) = map_binding_for(self.active_screen, sub) {
+                self.confirm_remove = Some(ConfirmRemoveState { ids, path, summary, do_not_ask_again: true, busy: false, error: None });
+                self.execute_remove();
+            }
+            return;
+        }
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        if let Some((_, path, _)) = map_binding_for(self.active_screen, sub) {
+            self.confirm_remove = Some(ConfirmRemoveState { ids, path, summary, do_not_ask_again: self.skip_remove_confirm, busy: false, error: None });
+        }
+    }
+
+    fn execute_remove(&mut self) {
+        let Some(state) = self.confirm_remove.take() else { return; };
+        let profile = self.active_profile();
+        let mgr = self.manager.clone();
+        let tx = self.crud_tx.clone();
+        self.crud_busy = true;
+        self.last_action = format!("Removing {} item(s)...", state.ids.len());
+        self.rt.spawn(async move {
+            let res = mgr.remove_map_items(Some(&profile), state.path, &state.ids).await
+                .map(|v| format!("{} item(s) removido(s)", v.get("count").and_then(Json::as_u64).unwrap_or(0)))
+                .map_err(|e| e.message);
+            let _ = tx.send(CrudWorkerMsg::Done { from_dialog: false, label: "Removed".into(), keep_open: false, result: res });
+        });
+    }
+
+    fn poll_crud_workers(&mut self) {
+        while let Ok(msg) = self.crud_rx.try_recv() {
+            match msg {
+                CrudWorkerMsg::Schema { cache_label, result } => {
+                    if let Some(d) = &mut self.crud_dialog {
+                        if d.cache_label == cache_label {
+                            match result {
+                                Ok(specs) => { d.apply_schema(specs); d.error = None; }
+                                Err(e) => { d.loading = false; d.error = Some(format!("Falha ao carregar schema do formulario: {e}")); }
+                            }
+                        }
+                    }
+                }
+                CrudWorkerMsg::Done { from_dialog, label, keep_open, result } => {
+                    self.crud_busy = false;
+                    match &result {
+                        Ok(ok_msg) => {
+                            self.toast = Some((format!("OK  {ok_msg}"), false, Instant::now()));
+                            self.last_action = format!("{label}: {ok_msg}");
+                            self.selected_ids.clear();
+                            let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+                            self.loading.remove(&(self.active_screen, sub));
+                            self.refresh_screen(self.active_screen);
+                        }
+                        Err(e) => {
+                            self.last_action = format!("{label} erro: {e}");
+                            if !from_dialog { self.toast = Some((format!("Erro: {e}"), true, Instant::now())); }
+                        }
+                    }
+                    if from_dialog {
+                        if let Some(d) = &mut self.crud_dialog {
+                            d.on_save_result(result, keep_open);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn refresh_screen(&mut self, screen: ScreenKind) {
@@ -724,7 +942,7 @@ impl WinboxGuiApp {
                     ui.allocate_ui_with_layout(Vec2::new(avail, 20.0), Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("Live  |  core: RouterManager").size(t.small_font_size).color(p.success));
                         ui.add_space(16.0);
-                        let count_label = if matches!(self.active_screen, ScreenKind::Terminal | ScreenKind::Logs) { "live session".to_string() } else { format!("{count} items") };
+                        let count_label = if matches!(self.active_screen, ScreenKind::Terminal | ScreenKind::Logs) { "live session".to_string() } else if !self.selected_ids.is_empty() { format!("[x] {} selected | {} items", self.selected_ids.len(), count) } else { format!("{count} items") };
                         ui.label(RichText::new(format!("{}   |   {}", count_label, self.active_profile())).size(t.small_font_size).color(p.text_muted));
                     });
                 }
@@ -780,6 +998,9 @@ impl WinboxGuiApp {
                         let r = ui.add(egui::Button::new(RichText::new(*label).size(t.small_font_size + 0.5).color(col)).fill(if active { p.selection } else { Color32::TRANSPARENT }).stroke(Stroke::NONE).corner_radius(CornerRadius::same(t.radius)));
                         if r.clicked() {
                             self.subtabs.insert(self.active_screen, i);
+                            self.selected_ids.clear();
+                            self.selected_row = None;
+                            self.ctx_menu = None;
                             self.refresh_screen(self.active_screen);
                         }
                         if active {
@@ -840,6 +1061,7 @@ impl WinboxGuiApp {
             "ip-addresses" | "addresses" | "ipaddresses" => ScreenKind::IpAddresses,
             "firewall" | "ip-firewall" => ScreenKind::IpFirewall,
             "routes" => ScreenKind::Routes,
+            "bridge" => ScreenKind::Bridge,
             "terminal" => ScreenKind::Terminal,
             "log" | "logs" | "live-log" => ScreenKind::Logs,
             "resources" | "system-resources" => ScreenKind::SystemResources,
@@ -850,17 +1072,18 @@ impl WinboxGuiApp {
 
     pub fn configure_agent_offer(&mut self, offer_now: bool) {
         let agents = crate::plugplay::detect_agents();
-        self.agent_checked.clear();
-        for a in &agents {
-            if a.detected {
-                self.agent_checked.insert(a.id.clone(), !a.already_registered);
+        if offer_now || self.agent_checked.is_empty() {
+            self.agent_checked.clear();
+            for a in &agents {
+                if a.detected {
+                    self.agent_checked.insert(a.id.clone(), !a.already_registered);
+                }
             }
         }
         self.agent_offer = agents;
         if offer_now {
-            self.show_agent_setup = true;
-        } else {
             self.agent_results.clear();
+            self.show_agent_setup = true;
         }
     }
 
@@ -873,6 +1096,8 @@ impl WinboxGuiApp {
         let mut run_register = false;
         egui::Window::new("MCP agent plug-and-play").open(&mut open).collapsible(false).resizable(true).default_width(640.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.label(RichText::new("Detected MCP agents on this machine. Registration writes a timestamped backup before touching any existing config and always uses --stdio.").color(p.text));
+            let exe_disp = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_else(|_| "winbox-mcp".into());
+            ui.label(RichText::new(format!("Binary registered: {exe_disp}")).color(p.text_muted).size(t.small_font_size));
             ui.add_space(8.0);
             let detected: Vec<_> = self.agent_offer.iter().filter(|a| a.detected).cloned().collect();
             if detected.is_empty() {
@@ -888,6 +1113,7 @@ impl WinboxGuiApp {
             }
             if !self.agent_results.is_empty() {
                 ui.separator();
+                ui.label(RichText::new("Resultado deste registro (o modal continua aberto para conferencia):").strong().color(p.accent).size(t.small_font_size));
                 for line in &self.agent_results {
                     ui.add(egui::Label::new(RichText::new(line).color(if line.contains("ERROR") { p.danger } else { p.success }).size(t.small_font_size)).wrap());
                 }
@@ -917,9 +1143,153 @@ impl WinboxGuiApp {
                 }
             }
             self.agent_results = results;
-            self.configure_agent_offer(false);
+            self.agent_offer = crate::plugplay::detect_agents();
+            self.last_action = format!("Agent registration finished ({} result line(s)); backup saved.", self.agent_results.len());
         }
         if !open || close_after { self.show_agent_setup = false; }
+    }
+
+    fn current_selected_ids_vec(&self) -> Option<Vec<Json>> {
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        let data = self.data.get(&(self.active_screen, sub))?;
+        let ids: Vec<Json> = data.rows.iter().filter_map(|r| {
+            let n: u64 = r.get("id")?.trim().parse().ok()?;
+            if self.selected_ids.contains(&n) { crud_dialog::id_to_json(&n.to_string()) } else { None }
+        }).collect();
+        if ids.is_empty() { None } else { Some(ids) }
+    }
+
+    fn remove_selected_flow(&mut self) {
+        let Some(ids) = self.current_selected_ids_vec() else { return; };
+        let summary = if ids.len() == 1 {
+            let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+            let name = self.data.get(&(self.active_screen, sub)).and_then(|d| {
+                d.rows.iter().find(|r| r.get("id").and_then(|s| s.trim().parse::<u64>().ok()).map(|n| ids[0] == json!(n)).unwrap_or(false)).and_then(|r| r.get("name").or_else(|| r.get("address")).or_else(|| r.get("chain")).cloned())
+            });
+            match name { Some(n) if !n.is_empty() => format!("\"{n}\""), _ => format!("item {}", ids[0]) }
+        } else {
+            format!("{} selected items", ids.len())
+        };
+        self.start_remove_flow(ids, summary, false);
+    }
+
+    fn open_comment_for_selected(&mut self) {
+        let Some(ids) = self.current_selected_ids_vec() else { return; };
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        let Some((_, path, _)) = map_binding_for(self.active_screen, sub) else { return; };
+        let initial = self.data.get(&(self.active_screen, sub)).and_then(|d| {
+            d.rows.iter().find(|r| r.get("id").and_then(|s| s.trim().parse::<u64>().ok()).map(|n| ids[0] == json!(n)).unwrap_or(false)).and_then(|r| r.get("comment").cloned())
+        }).unwrap_or_default();
+        self.comment_dialog = Some(CommentDialogState { ids, path, text: initial.clone(), initial, busy: false, error: None });
+    }
+
+    fn open_properties_for_first_selected(&mut self) {
+        let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+        if let Some(data) = self.data.get(&(self.active_screen, sub)) {
+            let found = data.rows.iter().find(|r| r.get("id").and_then(|s| s.trim().parse::<u64>().ok()).map(|n| self.selected_ids.contains(&n)).unwrap_or(false)).cloned()
+                .or_else(|| self.selected_row.and_then(|i| data.rows.get(i).cloned()));
+            if let Some(row) = found { self.open_crud_properties(&row); }
+        }
+    }
+
+    fn render_crud_overlays(&mut self, ctx: &egui::Context) {
+        let p = self.themes.palette.clone();
+        let t = self.themes.current.clone();
+        let screen = self.active_screen;
+        let sub = self.subtabs.get(&screen).copied().unwrap_or(0);
+
+        if let Some(mut dlg) = self.crud_dialog.take() {
+            let mut suggestions: HashMap<String, Vec<String>> = HashMap::new();
+            if screen == ScreenKind::IpFirewall {
+                let nat = sub == 1;
+                suggestions.insert("chain".into(), if nat { vec!["srcnat".into(), "dstnat".into()] } else { vec!["input".into(), "forward".into(), "output".into()] });
+                suggestions.insert("action".into(), if nat { vec!["masquerade".into(), "src-nat".into(), "dst-nat".into(), "accept".into(), "return".into()] } else { vec!["accept".into(), "drop".into(), "reject".into(), "fasttrack-connection".into(), "return".into(), "passthrough".into()] });
+            }
+            if let Some(idata) = self.data.get(&(ScreenKind::Interfaces, 0)) {
+                let names: Vec<String> = idata.rows.iter().filter_map(|r| r.get("name").cloned()).filter(|s| !s.is_empty()).collect();
+                if !names.is_empty() {
+                    for k in ["in_interface", "out_interface"] { suggestions.insert(k.to_string(), names.clone()); }
+                }
+            }
+            let action = dlg.render(ctx, &p, &t, &suggestions);
+            let close = dlg.should_close;
+            if !close { self.crud_dialog = Some(dlg); }
+            if let CrudDialogAction::Save { keep_open, payload } = action {
+                self.spawn_dialog_save(keep_open, payload);
+            }
+        }
+
+        if let Some(mut state) = self.confirm_remove.take() {
+            let mut skip = self.skip_remove_confirm;
+            let (confirmed, cancelled) = crud_dialog::render_confirm_remove(ctx, &p, &t, &mut state, &mut skip);
+            self.skip_remove_confirm = skip;
+            if confirmed {
+                self.confirm_remove = Some(state);
+                self.execute_remove();
+            } else if !cancelled {
+                self.confirm_remove = Some(state);
+            }
+        }
+
+        if let Some(mut state) = self.comment_dialog.take() {
+            let (apply, cancel) = crud_dialog::render_comment_dialog(ctx, &p, &t, &mut state);
+            if apply {
+                let text = state.text.clone();
+                self.spawn_map_update(state.ids.clone(), json!({"comment": text}), "Comment".into(), false);
+            } else if !cancel {
+                self.comment_dialog = Some(state);
+            }
+        }
+
+        if let Some((pos, row_idx)) = self.ctx_menu {
+            let row = self.data.get(&(screen, sub)).and_then(|d| d.rows.get(row_idx)).cloned();
+            if let Some(row) = row {
+                let can_m2 = map_binding_for(screen, sub).is_some() && row.get("id").is_some();
+                let mut menu_act: Option<&str> = None;
+                #[allow(deprecated)]
+                egui::Area::new(egui::Id::new("wb_table_ctx_menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+                    Frame::default().fill(p.panel_bg).stroke(Stroke::new(1.0, p.accent)).corner_radius(CornerRadius::same(t.radius)).inner_margin(Margin::symmetric(6, 6)).show(ui, |ui| {
+                        ui.set_min_width(170.0);
+                        if ui.add_enabled(can_m2, egui::Button::new("Properties").frame(false)).clicked() { menu_act = Some("props"); }
+                        if ui.add_enabled(can_m2, egui::Button::new("Comment").frame(false)).clicked() { menu_act = Some("comment"); }
+                        ui.separator();
+                        if ui.add_enabled(can_m2, egui::Button::new("Enable").frame(false)).clicked() { menu_act = Some("enable"); }
+                        if ui.add_enabled(can_m2, egui::Button::new("Disable").frame(false)).clicked() { menu_act = Some("disable"); }
+                        if ui.add_enabled(can_m2, egui::Button::new(RichText::new("Remove").color(p.danger)).frame(false)).clicked() { menu_act = Some("remove"); }
+                        ui.separator();
+                        if ui.add(egui::Button::new("Table settings (Columns)").frame(false)).clicked() { menu_act = Some("columns"); }
+                    });
+                });
+                match menu_act {
+                    Some("props") => { self.ctx_menu = None; self.open_crud_properties(&row); }
+                    Some("comment") => { self.ctx_menu = None; self.selected_ids.clear(); if let Some(id) = row.get("id").and_then(|s| s.trim().parse::<u64>().ok()) { self.selected_ids.insert(id); } self.open_comment_for_selected(); }
+                    Some("enable") => { self.ctx_menu = None; self.selected_ids.clear(); if let Some(id) = row.get("id").and_then(|s| s.trim().parse::<u64>().ok()) { self.selected_ids.insert(id); } if let Some(ids) = self.current_selected_ids_vec() { self.spawn_map_update(ids, json!({"disabled": false}), "Enable".into(), false); } }
+                    Some("disable") => { self.ctx_menu = None; self.selected_ids.clear(); if let Some(id) = row.get("id").and_then(|s| s.trim().parse::<u64>().ok()) { self.selected_ids.insert(id); } if let Some(ids) = self.current_selected_ids_vec() { self.spawn_map_update(ids, json!({"disabled": true}), "Disable".into(), false); } }
+                    Some("remove") => { self.ctx_menu = None; self.selected_ids.clear(); if let Some(id) = row.get("id").and_then(|s| s.trim().parse::<u64>().ok()) { self.selected_ids.insert(id); } self.remove_selected_flow(); }
+                    Some("columns") => { self.ctx_menu = None; self.show_columns_popup = true; }
+                    _ => {}
+                }
+            } else {
+                self.ctx_menu = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { self.ctx_menu = None; }
+        }
+
+        let toast_expired = self.toast.as_ref().map(|t| t.2.elapsed() > Duration::from_millis(5500)).unwrap_or(false);
+        if toast_expired { self.toast = None; }
+        if let Some((msg, is_err, _)) = self.toast.clone() {
+            let mut close_toast = false;
+            #[allow(deprecated)]
+            egui::Area::new(egui::Id::new("wb_toast_overlay")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -34.0)).order(egui::Order::Foreground).show(ctx, |ui| {
+                Frame::default().fill(p.topbar_bg).stroke(Stroke::new(1.2, if is_err { p.danger } else { p.success })).corner_radius(CornerRadius::same(t.radius)).inner_margin(Margin::symmetric(10, 7)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(msg.chars().take(110).collect::<String>()).color(if is_err { p.danger } else { p.success }).size(t.small_font_size).strong());
+                        if ui.small_button("x").clicked() { close_toast = true; }
+                    });
+                });
+            });
+            if close_toast { self.toast = None; }
+        }
     }
 
     fn close_active_section(&mut self) {
@@ -943,23 +1313,47 @@ impl WinboxGuiApp {
             });
             return;
         }
+        let screen = self.active_screen;
+        let sub = self.subtabs.get(&screen).copied().unwrap_or(0);
+        let can_m2 = map_binding_for(screen, sub).is_some();
+        let has_sel = !self.selected_ids.is_empty();
+        let can_act = can_m2 && has_sel && !self.crud_busy;
         Frame::default().fill(p.panel_bg).inner_margin(Margin::symmetric(8, 4)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let primary = ui.add(egui::Button::new(RichText::new("+ New").color(p.accent_text)).fill(p.accent).stroke(Stroke::NONE).corner_radius(CornerRadius::same(t.radius)));
-                if primary.clicked() {
-                    self.last_action = format!("{} is in read-only mode (data via RouterManager)", self.active_screen.title());
-                }
+            ui.horizontal_wrapped(|ui| {
+                let mut primary = ui.add_enabled(can_m2, egui::Button::new(RichText::new("+ New").color(p.accent_text)).fill(p.accent).stroke(Stroke::NONE).corner_radius(CornerRadius::same(t.radius)));
+                if !can_m2 { primary = primary.on_hover_text("New via M2 disponivel nas abas principais (Interfaces, Bridge, IP Addresses, Filter Rules, Routes, DHCP Leases)"); }
+                if primary.clicked() { self.open_crud_new(); }
                 if ui.add(egui::Button::new(RichText::new("Refresh").color(p.text)).fill(p.window_bg).corner_radius(CornerRadius::same(t.radius))).clicked() {
-                    self.refresh_screen(self.active_screen);
-                }
-                for label in ["Enable", "Disable", "Remove"] {
-                    let _ = ui.add_enabled(false, egui::Button::new(RichText::new(label).color(p.disabled)).fill(Color32::TRANSPARENT));
+                    self.refresh_screen(screen);
                 }
                 ui.separator();
-                let key = self.active_screen;
-                let f = self.filter.entry(key).or_default();
-                ui.add(egui::TextEdit::singleline(f).hint_text("Filter table...").desired_width(190.0).font(egui::FontId::proportional(t.font_size)));
+                if ui.add_enabled(can_act, egui::Button::new("Enable")).on_hover_text("Enable selected items (Ctrl+click selects multiple)").clicked() {
+                    if let Some(ids) = self.current_selected_ids_vec() { self.spawn_map_update(ids, json!({"disabled": false}), "Enable".into(), false); }
+                }
+                if ui.add_enabled(can_act, egui::Button::new("Disable")).on_hover_text("Disable selected items").clicked() {
+                    if let Some(ids) = self.current_selected_ids_vec() { self.spawn_map_update(ids, json!({"disabled": true}), "Disable".into(), false); }
+                }
+                if ui.add_enabled(can_act, egui::Button::new(RichText::new("Remove").color(if can_act { p.danger } else { p.disabled }))).on_hover_text("Delete selected items (asks confirmation)").clicked() {
+                    self.remove_selected_flow();
+                }
+                if ui.add_enabled(can_act, egui::Button::new("Comment")).on_hover_text("Set comment on selected items").clicked() {
+                    self.open_comment_for_selected();
+                }
+                ui.separator();
+                let f = self.filter.entry(screen).or_default();
+                ui.add(egui::TextEdit::singleline(f).hint_text("Filter table...").desired_width(160.0).font(egui::FontId::proportional(t.font_size)));
                 if ui.add(egui::Button::new("Clear").frame(false)).clicked() { f.clear(); }
+                let cols = self.data.get(&(screen, sub)).map(|d| d.columns.clone()).unwrap_or_default();
+                let cur_fcol = self.filter_column.get(&screen).and_then(|o| o.clone());
+                let fcol_label = cur_fcol.clone().unwrap_or_else(|| "All cols".into());
+                egui::ComboBox::from_id_salt(("filter_col_combo", screen))
+                    .selected_text(RichText::new(fcol_label).size(t.small_font_size).color(p.text_muted))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(cur_fcol.is_none(), "All columns").clicked() { self.filter_column.insert(screen, None); }
+                        for c in cols.iter().take(30) {
+                            if ui.selectable_label(cur_fcol.as_deref() == Some(c.as_str()), pretty_label(c)).clicked() { self.filter_column.insert(screen, Some(c.clone())); }
+                        }
+                    });
                 ui.separator();
                 if ui.button("Columns").on_hover_text("Configure visible columns").clicked() {
                     self.show_columns_popup = !self.show_columns_popup;
@@ -967,10 +1361,9 @@ impl WinboxGuiApp {
                 if ui.add(egui::Button::new(if self.show_actions { "Actions <" } else { "Actions >" }).frame(false)).clicked() {
                     self.show_actions = !self.show_actions;
                 }
-                let sub = self.subtabs.get(&key).copied().unwrap_or(0);
-                if self.loading.contains(&(key, sub)) {
+                if self.loading.contains(&(screen, sub)) || self.crud_busy {
                     ui.spinner();
-                    ui.label(RichText::new("Loading...").color(p.text_muted).size(t.small_font_size));
+                    ui.label(RichText::new(if self.crud_busy { "Writing..." } else { "Loading..." }).color(p.text_muted).size(t.small_font_size));
                 }
             });
         });
@@ -983,8 +1376,20 @@ impl WinboxGuiApp {
             ui.set_min_width(width - 16.0);
             ui.label(RichText::new("Actions").strong().color(p.text));
             ui.add_space(6.0);
+            let sub = self.subtabs.get(&self.active_screen).copied().unwrap_or(0);
+            if map_binding_for(self.active_screen, sub).is_some() {
+                if ui.button("New item...").clicked() { self.open_crud_new(); }
+                let can_edit = !self.selected_ids.is_empty() && !self.crud_busy;
+                if ui.add_enabled(can_edit, egui::Button::new("Properties")).on_hover_text("Edit selected item (or double-click a row)").clicked() {
+                    self.open_properties_for_first_selected();
+                }
+                ui.add_space(6.0);
+            }
             if ui.button("Reload table").clicked() { self.refresh_screen(self.active_screen); }
             if ui.button("Clear filter").clicked() { self.filter.insert(self.active_screen, String::new()); }
+            if !self.selected_ids.is_empty() {
+                if ui.button("Clear selection").clicked() { self.selected_ids.clear(); self.selected_row = None; }
+            }
             ui.add_space(12.0);
             ui.label(RichText::new("Configuration").color(p.text_muted).size(t.small_font_size));
             if ui.button("System Resources").clicked() { self.open_screen(ScreenKind::SystemResources); }
@@ -1080,12 +1485,28 @@ impl WinboxGuiApp {
     fn render_table(&mut self, ui: &mut Ui, data: &TableData, key: (ScreenKind, usize)) {
         let p = self.themes.palette.clone();
         let t = self.themes.current.clone();
-        let all_cols = data.columns.clone();
+        let all_cols = if data.columns.is_empty() {
+            match key.0 {
+                ScreenKind::Bridge => vec!["flags", "name", "actual_mtu", "mac_address", "protocol_mode", "comment"].into_iter().map(str::to_string).collect(),
+                ScreenKind::Interfaces => vec!["flags", "name", "type", "mtu", "mac_address"].into_iter().map(str::to_string).collect(),
+                ScreenKind::IpAddresses => vec!["flags", "address", "network", "interface", "comment"].into_iter().map(str::to_string).collect(),
+                ScreenKind::IpFirewall => vec!["flags", "chain", "action", "protocol", "comment"].into_iter().map(str::to_string).collect(),
+                ScreenKind::Routes => vec!["flags", "dst_address", "gateway", "distance"].into_iter().map(str::to_string).collect(),
+                _ => data.columns.clone(),
+            }
+        } else { data.columns.clone() };
         let selected_cols = self.visible_cols_map.entry(key.0).or_insert_with(|| preferred_columns(key.0, &all_cols)).clone();
         let visible_cols: Vec<String> = if selected_cols.is_empty() { data.columns.iter().take(8).cloned().collect() } else { selected_cols };
         let needle = self.filter.get(&key.0).cloned().unwrap_or_default().to_lowercase();
+        let fcol = self.filter_column.get(&key.0).and_then(|o| o.clone());
         let mut rows: Vec<(usize, &BTreeMap<String, String>)> = data.rows.iter().enumerate()
-            .filter(|(_, r)| needle.is_empty() || r.values().any(|v| v.to_lowercase().contains(&needle)))
+            .filter(|(_, r)| {
+                if needle.is_empty() { return true; }
+                match &fcol {
+                    Some(col) => r.get(col).map(|v| v.to_lowercase().contains(&needle)).unwrap_or(false),
+                    None => r.values().any(|v| v.to_lowercase().contains(&needle)),
+                }
+            })
             .collect();
         if let Some((col, asc)) = self.sort_col.get(&key.0) {
             rows.sort_by(|a, b| {
@@ -1121,7 +1542,8 @@ impl WinboxGuiApp {
             }
             for (row_idx, row) in rows.iter().copied() {
                 let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, t.row_height), Sense::click());
-                let is_selected = self.selected_row == Some(row_idx);
+                let row_id_u64 = row.get("id").and_then(|s| s.trim().parse::<u64>().ok());
+                let is_selected = row_id_u64.map(|id| self.selected_ids.contains(&id)).unwrap_or(self.selected_row == Some(row_idx));
                 let bg = if is_selected { p.selection } else if resp.hovered() { p.row_hover } else if row_idx % 2 == 1 { p.row_alt } else { p.window_bg };
                 ui.painter().rect_filled(row_rect, if t.pixel { 0.0 } else { 2.0 }, bg);
                 ui.painter().line_segment([row_rect.left_bottom(), row_rect.right_bottom()], Stroke::new(0.5, p.border));
@@ -1145,7 +1567,8 @@ impl WinboxGuiApp {
                         ui.painter().text(pr.center(), Align2::CENTER_CENTER, label, egui::FontId::new(if t.pixel { 8.0 } else { t.small_font_size - 0.5 }, if t.pixel { egui::FontFamily::Name("pixel".into()) } else { egui::FontFamily::Proportional }), fg);
                     } else {
                         let val = display_cell(col, row);
-                        let fcolor = if col == "name" || col == "address" || col == "dst-address" { p.text } else { p.text_muted };
+                        let row_disabled = row.get("disabled").map(|v| v == "true" || v == "1").unwrap_or(false);
+                        let fcolor = if row_disabled { p.disabled } else if col == "name" || col == "address" || col == "dst-address" || col == "dst_address" { p.text } else { p.text_muted };
                         let fam = if t.pixel { egui::FontFamily::Name("pixel".into()) } else { egui::FontFamily::Proportional };
                         let font = egui::FontId::new(if t.pixel { t.font_size - 1.0 } else { t.font_size - 0.5 }, fam);
                         let mc = (((cr.width() - 20.0) / (font.size * if t.pixel { 0.88 } else { 0.56 })).floor() as usize).max(3);
@@ -1153,7 +1576,35 @@ impl WinboxGuiApp {
                     }
                     cx += widths[i];
                 }
-                if resp.clicked() { self.selected_row = Some(row_idx); }
+                if resp.clicked() {
+                    self.ctx_menu = None;
+                    self.selected_row = Some(row_idx);
+                    let ctrl = ui.input(|i| i.modifiers.ctrl);
+                    if let Some(id) = row_id_u64 {
+                        if ctrl {
+                            if self.selected_ids.contains(&id) { self.selected_ids.remove(&id); } else { self.selected_ids.insert(id); }
+                        } else {
+                            self.selected_ids.clear();
+                            self.selected_ids.insert(id);
+                        }
+                    } else {
+                        self.selected_ids.clear();
+                    }
+                }
+                if resp.double_clicked() && !row.is_empty() {
+                    self.open_crud_properties(row);
+                }
+                if resp.secondary_clicked() {
+                    if let Some(id) = row_id_u64 {
+                        if !self.selected_ids.contains(&id) {
+                            self.selected_ids.clear();
+                            self.selected_ids.insert(id);
+                        }
+                    }
+                    self.selected_row = Some(row_idx);
+                    let pos = resp.interact_pointer_pos().unwrap_or_else(|| row_rect.center());
+                    self.ctx_menu = Some((pos, row_idx));
+                }
             }
             if rows_empty_hint(data, &rows) {
                 ui.add_space(20.0);
@@ -1571,6 +2022,7 @@ impl WinboxGuiApp {
 impl eframe::App for WinboxGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_worker(ui.ctx());
+        self.poll_crud_workers();
         self.term_panel.poll();
         self.chat.poll();
         match self.view {
@@ -1588,6 +2040,7 @@ impl eframe::App for WinboxGuiApp {
                 self.render_main(ui);
             }
         }
+        self.render_crud_overlays(ui.ctx());
         self.render_agent_setup_modal(ui.ctx());
     }
 }
@@ -1597,6 +2050,12 @@ fn fetch_source(mgr: &Arc<RouterManager>, profile: &str, source: Source) -> std:
     let profile = profile.to_string();
     Box::pin(async move {
         match source {
+            Source::Map { path, cache_label, fallback } => {
+                match mgr.query_map_path(Some(&profile), path, cache_label, &json!({ "limit": 500 })).await {
+                    Ok(v) => Ok(domain_to_table(&v)),
+                    Err(_) => run_cli_table(&mgr, &profile, fallback, false).await,
+                }
+            }
             Source::Domain(domain, fallback) => {
                 match mgr.query_domain(domain, &json!({ "profile": profile, "limit": 200 })).await {
                     Ok(v) => Ok(domain_to_table(&v)),
@@ -1641,19 +2100,31 @@ async fn run_cli_raw(mgr: &RouterManager, profile: &str, cmd: &str) -> Result<St
 fn domain_to_table(v: &Json) -> TableData {
     let items = v.get("items").and_then(Json::as_array).cloned().unwrap_or_default();
     let mut rows = Vec::new();
-    let mut columns = Vec::new();
+    let mut all_cols: BTreeSet<String> = BTreeSet::new();
     for item in items {
         if let Some(obj) = item.as_object() {
             let mut row = BTreeMap::new();
             for (k, val) in obj {
                 if k == "extra_fields" { continue; }
                 let s = match val { Json::String(s) => s.clone(), Json::Null => String::new(), other => other.to_string() };
-                if !columns.contains(k) { columns.push(k.to_string()); }
                 row.insert(k.clone(), s);
             }
+            if !row.contains_key("flags") {
+                if let Some(d) = row.get("disabled") {
+                    let fl = if d == "true" || d == "1" { "X" } else { "R" };
+                    row.insert("flags".to_string(), fl.to_string());
+                }
+            }
+            all_cols.extend(row.keys().filter(|k| k.as_str() != "id").cloned());
             rows.push(row);
         }
     }
+    let priority = ["flags", "name", "address", "dst_address", "network", "interface", "chain", "action", "src_address", "gateway", "distance", "routing_table", "comment"];
+    let mut columns = Vec::new();
+    for p in priority {
+        if all_cols.remove(p) { columns.push(p.to_string()); }
+    }
+    for c in all_cols { columns.push(c); }
     TableData { columns, rows, ..Default::default() }
 }
 
@@ -1714,24 +2185,32 @@ fn parse_kv_lines(stdout: &str) -> Vec<(String, String)> {
 
 fn preferred_columns(kind: ScreenKind, cols: &[String]) -> Vec<String> {
     let preferred: &[&str] = match kind {
-        ScreenKind::Interfaces => &["flags", "name", "type", "actual-mtu", "mtu", "mac-address"],
+        ScreenKind::Interfaces => &["flags", "name", "type", "actual_mtu", "actual-mtu", "mtu", "mac_address", "mac-address"],
         ScreenKind::IpAddresses => &["flags", "address", "network", "interface", "vrf"],
-        ScreenKind::IpFirewall => &["flags", "chain", "action", "src-address", "dst-address", "protocol", "src-port", "dst-port", "comment"],
-        ScreenKind::Routes => &["flags", "dst-address", "routing-table", "gateway", "distance", "scope"],
+        ScreenKind::IpFirewall => &["flags", "chain", "action", "src_address", "src-address", "dst_address", "dst-address", "protocol", "dst_port", "dst-port", "comment"],
+        ScreenKind::Routes => &["flags", "dst_address", "dst-address", "routing_table", "routing-table", "gateway", "distance", "scope"],
+        ScreenKind::Bridge => &["flags", "name", "actual_mtu", "mac_address", "mac-address", "protocol_mode", "comment"],
+        ScreenKind::DhcpLeases => &["flags", "address", "mac_address", "host_name", "server", "comment"],
         _ => &[],
     };
     let mut out = Vec::new();
-    for p in preferred { if cols.iter().any(|c| c == p) { out.push((*p).to_string()); } }
-    if out.is_empty() {
-        for c in cols { if c != "index" && !out.contains(c) { out.push(c.clone()); } }
+    for p in preferred {
+        if let Some(exact) = cols.iter().find(|c| c.as_str() == *p) {
+            if !out.contains(exact) { out.push(exact.clone()); }
+        }
+    }
+    if out.len() < 4 {
+        for c in cols {
+            if c != "index" && c != "id" && !out.contains(c) && out.len() < 9 { out.push(c.clone()); }
+        }
     }
     out
 }
 
 fn column_width(col: &str) -> f32 {
     match col {
-        "name" | "comment" | "address" | "dst-address" => 175.0,
-        "mac-address" | "gateway" | "src-address" => 165.0,
+        "name" | "comment" | "address" | "dst-address" | "dst_address" => 175.0,
+        "mac-address" | "mac_address" | "gateway" | "src-address" | "src_address" => 165.0,
         "type" => 115.0,
         "flags" | "status" => 105.0,
         _ => 145.0,
