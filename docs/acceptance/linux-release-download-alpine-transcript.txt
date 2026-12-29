@@ -1,0 +1,34 @@
+Clean Linux VM acceptance: Alpine Linux 3.20 live VM in VMware Workstation (headless nogui, RAM-only tmpfs root, no hard disk, no NIC, offline, zero Rust/Node/Python).
+Binary: downloaded from public GitHub Release v0.1.0 x86_64-unknown-linux-musl static ELF (13 MB, PT_INTERP none, DT_NEEDED none).
+
+=== CLEAN ALPINE ACCEPT START ===
+3.20.3
+Linux (none) 6.6.49-0-virt #1-Alpine SMP PREEMPT_DYNAMIC 2024-09-04 12:53:09 x86_64 Linux
+-- toolchains/runtimes in guest --
+PASS: zero rustc/cargo/node/npm/python3/python
+PASS: binary staged on RAM disk
+/tmp/winbox-mcp: OK
+PASS: SHA256 transfer integrity
+PASS: --version
+PASS: --help does not create config
+PASS: auto stdio via pipe (no --stdio flag) initialize
+PASS: auto stdio tools/list 8 tools
+PASS: first-run auto config example
+PASS: explicit --stdio tools/call router_list_profiles
+-- headless ./winbox-mcp stdout (rc=0) --
+winbox-mcp: created example router profile config at /tmp/h3/.winbox-mcp/config.toml — edit [profiles.example] with your router details.
+WinboxMCP plug-and-play config is ready at /tmp/h3/.winbox-mcp/config.toml
+A graphical display/OpenGL session is not available in this environment, so no window was opened.
+Run winbox-mcp --stdio for an MCP agent, winbox-mcp --setup to register detected agents, or winbox-mcp --detect-agents to inspect them.
+PASS: headless ./winbox-mcp graceful exit 0 with config
+winbox-mcp: created example router profile config at /tmp/h5/.winbox-mcp/config.toml — edit [profiles.example] with your router details.
+WinboxMCP plug-and-play setup
+Config: /tmp/h5/.winbox-mcp/config.toml | executable: /tmp/winbox-mcp
+OK Kimi Code -> /tmp/h5/.kimi-code/mcp.json | backup: /tmp/h5/.kimi-code/mcp.json.winbox-mcp.bak-1798567874
+Setup complete. Restart your MCP agent(s) so they reload server configs.
+PASS: setup registered entry and wrote backup while keeping existing server
+winbox-mcp: created example router profile config at /tmp/h6/.winbox-mcp/config.toml — edit [profiles.example] with your router details.
+PASS: --detect-agents emits JSON array
+FAILS=0
+ACCEPT_OVERALL=PASS
+=== ACCEPT END ===

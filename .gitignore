@@ -1,0 +1,21 @@
+/target/
+/dist/
+/dist-test/
+__pycache__/
+*.pyc
+*.pcap
+*.pcapng
+*.etl
+*.jg
+*.jg.gz
+*.log
+.env
+
+# Internal reverse-engineering lab, capture fixtures and personal profile scratch
+lab/
+docs/reference/
+README.profile.md
+
+# Never commit local saved GUI logins or backup files
+gui-saved-logins.toml
+*.winbox-mcp.bak-*

@@ -1,0 +1,58 @@
+{
+  "srp5_deterministic": {
+    "username": "admin",
+    "password": "interop-test",
+    "s_a_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "s_b_hex": "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40",
+    "salt_hex": "00112233445566778899aabbccddeeff",
+    "client_pub_x_hex": "718f0034ba92aade2eb5495170db6aa13f5d8c29f2c575942eb2d6390788a50a",
+    "client_pub_parity": 1,
+    "server_pub_x_hex": "2d9050e8cc86428ec8e8ec6513ce4190f609f6e085faa97103091651baa1a671",
+    "server_pub_parity": 0,
+    "i_hex": "63e4956878944ad76bc3378155017c2ed168f94d0741787a7fcd7616133b3cf5",
+    "x_gamma_hex": "4a88b69900339a114e6ff36f0e1d817e26c04e33b3e69e7e9975e12f3daf0a83",
+    "v_point_weierstrass_x_hex": "63905582fc88b199bc3ed73d669b76066a495cd3fd9fe2a2b1b2368530321381",
+    "v_point_y_hex": "0721b20c4bb86cda8537bfda279e3594f96740e3107d4869491c8146a5470ec5",
+    "redp1_iterations": 1,
+    "j_hex": "c055d19bdb7a5b341db29cb8b30abb2f46dac54d1cf3f33fdb7c7e7aac642bab",
+    "z_mont_x_hex": "34a6f7637cfdaa4f42595796e3c7990d6a47c7ef28f1e3975cf682dbb3283d53",
+    "secret_sha256_hex": "e3be77c7e2fd9e733ee156201ca0faa75af84efb8fb8c71db6bd32b99ece8024",
+    "client_cc_hex": "d1a5b38326216bbfabcee951fe56a5d81e1cb7bb1727fecd548df73551b34f9f",
+    "server_cc_hex": "3a6139ae679451019ca1ea18b0d651f017e02c1b50c83cfdb234c6a09b9fe3ba",
+    "client_tx_aes_hex": "cb82c88ed536f3434854e425fafa20d2",
+    "client_tx_hmac_hex": "b8d91fb2b8c53e3ee61a6135cb5fdb785177d4f8",
+    "client_rx_aes_hex": "c28b2e998183bb19d7eec464b7eb8ae7",
+    "client_rx_hmac_hex": "899545e4d0c9d64c78d0a7ae4748358b45948de6"
+  },
+  "encrypted_m2_record": {
+    "key_source": "client_tx_aes_hex and client_tx_hmac_hex from srp5_deterministic above",
+    "plaintext_m2_hex": "4d320100ff8802000d000000040000000200ff88020000000000010000000600ff09070700ff0907",
+    "hmac_sha1_hex": "3d7c29c0664ace7ab1ac0c5c48d714f3c6455fd8",
+    "pad_byte": 3,
+    "padded_plaintext_hex": "4d320100ff8802000d000000040000000200ff88020000000000010000000600ff09070700ff09073d7c29c0664ace7ab1ac0c5c48d714f3c6455fd803030303",
+    "iv_hex": "fedcba98765432100123456789abcdef",
+    "ciphertext_hex": "642a904a050fd8dd9469a25cc88d73a7f974957d50460ba8d9b3b59884945d9697d33a56f85423483bf35ec62c98fcb21ed6949b028f78654de3ac74e012ddb0",
+    "enc_record_hex": "0040fedcba98765432100123456789abcdef642a904a050fd8dd9469a25cc88d73a7f974957d50460ba8d9b3b59884945d9697d33a56f85423483bf35ec62c98fcb21ed6949b028f78654de3ac74e012ddb0",
+    "framed_chunks_hex": "52060040fedcba98765432100123456789abcdef642a904a050fd8dd9469a25cc88d73a7f974957d50460ba8d9b3b59884945d9697d33a56f85423483bf35ec62c98fcb21ed6949b028f78654de3ac74e012ddb0"
+  },
+  "chunker_300_bytes": {
+    "note": "300 bytes 00 01 02 ... 2b split as 255B tag 0x06 + 45B tag 0xff; no trailing zero-length chunk",
+    "framed_hex": "ff06000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfe2dffff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b",
+    "expected_chunk_lens_tags": [
+      [
+        255,
+        6
+      ],
+      [
+        45,
+        255
+      ]
+    ]
+  },
+  "real_wire_srp_chunks_observed": {
+    "srp_hello": "270661646d696e0027d89afa0601a2fac694aa6f38cd461016c702c1bffc72ce14a4ce6da2033e5001",
+    "srp_challenge": "31065655fbc0dba1cab6d26a2f34c4e9b1cd2ddb6b1f03c131e30292e73dbc6412e8009d1ae4609fe81043830c20abadcb5945",
+    "srp_confirm": "2006b263c3c9401db90b0a48cc98c975afddc876cd4a6dfaa2f7eb5b4123e99ca7c9",
+    "srp_server_cc": "20061cbe38e66b52f6e5ac073c311a89215526374a755d3bac176033fbc71f2ba2f9"
+  }
+}

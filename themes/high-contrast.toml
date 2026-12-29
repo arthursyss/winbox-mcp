@@ -1,0 +1,28 @@
+name = "High Contrast"
+font_size = 13.0
+small_font_size = 12.0
+radius = 0
+border_width = 1.5
+pixel = false
+sidebar_width = 220.0
+row_height = 29.0
+
+[colors]
+window_bg = "#000000"
+workspace_bg = "#000000"
+sidebar_bg = "#050505"
+topbar_bg = "#050505"
+titlebar_bg = "#001f3f"
+panel_bg = "#0a0a0a"
+row_alt = "#111111"
+row_hover = "#1f2d3d"
+selection = "#003f7f"
+accent = "#00e5ff"
+accent_text = "#000000"
+text = "#ffffff"
+text_muted = "#d0d0d0"
+border = "#ffffff"
+success = "#00ff66"
+warning = "#ffe600"
+danger = "#ff4d4d"
+disabled = "#a8a8a8"

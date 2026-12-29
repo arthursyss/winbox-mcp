@@ -1,0 +1,28 @@
+name = "Pixel Art"
+font_size = 11.0
+small_font_size = 10.0
+radius = 0
+border_width = 1.0
+pixel = true
+sidebar_width = 248.0
+row_height = 32.0
+
+[colors]
+window_bg = "#111526"
+workspace_bg = "#182038"
+sidebar_bg = "#0c1020"
+topbar_bg = "#0c1020"
+titlebar_bg = "#283e78"
+panel_bg = "#141b30"
+row_alt = "#19223d"
+row_hover = "#24325a"
+selection = "#314b8a"
+accent = "#ffcc33"
+accent_text = "#111526"
+text = "#f4f7ff"
+text_muted = "#9aa8d6"
+border = "#465b99"
+success = "#3dff9e"
+warning = "#ffcc33"
+danger = "#ff5d73"
+disabled = "#68749c"

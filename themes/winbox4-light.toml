@@ -1,0 +1,28 @@
+name = "Winbox 4 Light"
+font_size = 12.5
+small_font_size = 11.0
+radius = 3
+border_width = 1.0
+pixel = false
+sidebar_width = 212.0
+row_height = 27.0
+
+[colors]
+window_bg = "#f4f6f8"
+workspace_bg = "#e9eef3"
+sidebar_bg = "#ffffff"
+topbar_bg = "#ffffff"
+titlebar_bg = "#dcecf7"
+panel_bg = "#ffffff"
+row_alt = "#f1f5f9"
+row_hover = "#e3f0fb"
+selection = "#cfe8fc"
+accent = "#0b84d6"
+accent_text = "#ffffff"
+text = "#1d2a36"
+text_muted = "#607080"
+border = "#d4dde6"
+success = "#0b945e"
+warning = "#b98200"
+danger = "#cf3c3c"
+disabled = "#8794a1"

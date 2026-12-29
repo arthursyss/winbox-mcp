@@ -1,0 +1,28 @@
+name = "Winbox 4 Dark"
+font_size = 12.5
+small_font_size = 11.0
+radius = 3
+border_width = 1.0
+pixel = false
+sidebar_width = 212.0
+row_height = 27.0
+
+[colors]
+window_bg = "#1d252d"
+workspace_bg = "#293139"
+sidebar_bg = "#1d252d"
+topbar_bg = "#1d252d"
+titlebar_bg = "#193b55"
+panel_bg = "#222b34"
+row_alt = "#252f39"
+row_hover = "#2a3642"
+selection = "#1b4268"
+accent = "#1192f0"
+accent_text = "#ffffff"
+text = "#d7dee5"
+text_muted = "#8d9aa6"
+border = "#323d47"
+success = "#14b87a"
+warning = "#e2b93b"
+danger = "#e55353"
+disabled = "#7d8994"

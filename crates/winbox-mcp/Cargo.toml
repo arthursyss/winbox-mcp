@@ -1,0 +1,22 @@
+[package]
+name = "winbox-mcp"
+default-run = "winbox-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WinboxMCP: single-binary WinBox M2 MCP stdio server and native desktop GUI for MikroTik RouterOS (clean-room, MIT)"
+
+[dependencies]
+winbox-protocol = { path = "../winbox-protocol" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "sync", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-cbc", "cipher-aes-gcm", "hash-sha1", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa"] }
+thiserror = "2"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11"] }
+toml_edit = "0.22.27"
+
+[dev-dependencies]
+serde_json = "1"

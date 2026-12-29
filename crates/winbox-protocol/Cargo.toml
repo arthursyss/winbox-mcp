@@ -1,0 +1,24 @@
+[package]
+name = "winbox-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room MikroTik WinBox M2/EC-SRP5 and MNDP protocol implementation and client"
+
+[dependencies]
+num-bigint = "0.4"
+num-traits = "0.2"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+rand = "0.8"
+thiserror = "2"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+socket2 = "0.5"
+tokio = { version = "1", features = ["net", "io-util", "time", "rt", "rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time"] }

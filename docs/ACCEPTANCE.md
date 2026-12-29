@@ -1,0 +1,77 @@
+# Acceptance evidence — Phase 7 (single binary, static linkage, plug-and-play)
+
+This document separates what was verified on a **fresh/isolated machine environment** from what was only verified on an isolated profile of a developer machine. Nothing below claims a clean-OS result that was not actually run.
+
+## 1. Linux x86_64 musl binary — static verification
+
+Locally cross-compiled for `x86_64-unknown-linux-musl` with `+crt-static` (via `zig cc` cross toolchain on Windows; the CI workflow builds the tagged source natively on `ubuntu-latest` with `musl-tools`).
+
+Verified with `scripts/verify_artifacts.py verify-linux` (pure ELF header parsing, no external tools):
+- ELF64 x86-64, `e_type=2 (EXEC)`;
+- **no `PT_INTERP` segment** (no `/lib/ld-musl...` or `ld-linux` dynamic loader path embedded);
+- **no `DT_NEEDED` entries** (no shared libraries needed at load time);
+- final local test binary size: **13,154,808 bytes** (~12.55 MiB). Includes the MCP stdio server, CLI tools and the GUI code in one executable.
+
+## 2. Linux — mandatory clean machine acceptance (PASSED)
+
+**Environment:** disposable **Alpine Linux 3.20.3** VM (`kernel 6.6.49-0-virt x86_64`) in VMware Workstation 17.6.4, launched **headless (`vmrun ... nogui`)** with:
+- **RAM-only root** (tmpfs), **no virtual hard disk**;
+- **no network card** (`ethernet0.present="FALSE"`, offline);
+- verified inside the guest before running anything: **no `rustc`, `cargo`, `node`, `npm`, `python3` or `python`** on PATH or standard system paths.
+
+The binary was transferred offline inside the custom boot initramfs to a RAM disk and checked with BusyBox `sha256sum -c` against the host SHA-256 before running. All checks **passed** on the exact final local musl ELF (`FAILS=0`, `ACCEPT_OVERALL=PASS`):
+
+- `--version` returns `winbox-mcp 0.1.0` (exit 0);
+- `--help` returns 0 and **does not** create `~/.winbox-mcp/config.toml`;
+- automatic MCP stdio detection via stdin pipe **without** passing `--stdio` answered `initialize` (`serverInfo`) and `tools/list` (`router_get_interfaces`), and auto-created `~/.winbox-mcp/config.toml` containing `[profiles.example]`;
+- explicit `--stdio` answered `tools/call router_list_profiles` with the auto-created `example` profile;
+- headless `./winbox-mcp < /dev/null` (GUI auto-path in an offline machine with **no X server/display**) exited **0**, created its config and printed the graceful fallback message (no window, no panic/crash);
+- `--setup --yes` detected a simulated installed Kimi agent, registered `winbox` with `--stdio` args, created a `.winbox-mcp.bak-*` backup of the existing `mcp.json` and **kept the pre-existing `keep` MCP server**;
+- `--detect-agents` emitted valid JSON output.
+
+Evidence transcript: [`acceptance/linux-clean-alpine-vm-transcript.txt`](acceptance/linux-clean-alpine-vm-transcript.txt). The VM was powered off and deleted after the run; the pre-existing CHR VM was never stopped or altered.
+
+**CI additionally gates every Release:** [`.github/workflows/release.yml`](../.github/workflows/release.yml) runs the tagged Linux artifact inside a clean, network-disabled **`debian:12-slim`** container (`docker run --rm --network none`) before the GitHub Release is created. The release job only runs after this container acceptance and the Windows checks pass.
+
+## 3. Windows x64 — what was verified and what was not
+
+### Verified on the unified `winbox-mcp.exe` release build (`+crt-static`)
+
+- **PE import table inspection** (`verify_artifacts.py verify-windows`): no `msvcr*`, `vcruntime*`, `msvcp*`, Python, Node or other redistributable/runtime DLLs. Imported DLLs are only OS components (`kernel32.dll`, `user32.dll`, `advapi32.dll`, `bcrypt.dll`, `dwmapi.dll`, `gdi32.dll`, `imm32.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `opengl32.dll`, `shell32.dll`, `uxtheme.dll`, `ws2_32.dll`, `bcryptprimitives.dll`, `api-ms-win-core-synch-l1-2-0.dll`).
+- **MCP smoke tests with fresh isolated `HOME`/`USERPROFILE` and stripped child `PATH`** (only `C:\Windows\System32` — no cargo, rustc, Node or Python directories): passed for both explicit `--stdio` and automatic pipe detection. Verified `initialize`, all 8 `tools/list` tools, `router_list_profiles` returning the auto-created `example` profile, config creation on disk and clean exit code `0` after stdin close.
+- **Plug-and-play all four agents (isolated HOME, never touching real user configs):**
+  - `--setup --yes` registered `kimi-code`, `claude-code`, `codex` and `cursor`, created backups for the 3 pre-existing config files (`backups=3`), preserved an existing JSON server (`keep`) and a TOML server/comment (`node_repl`-style, `# comment keep`), and inserted `--stdio` arguments.
+  - Interactive `--setup` with piped answers `y, n, n, n` registered only the accepted agent (Kimi) and skipped the others — and never mis-entered stdio mode despite stdin being a pipe.
+  - GUI double-click simulation (no arguments, stdin `NUL` character device, fresh HOME): auto-created the example config, opened the native login window on the designated desktop monitor with `SWP_NOACTIVATE` and displayed the **MCP agent plug-and-play** modal. A registration action in that modal wrote a new agent config and refreshed the checkbox state to `already in config` live. Screenshot: [`screenshots/gui-first-run-agent-offer.png`](screenshots/gui-first-run-agent-offer.png).
+
+### Honest limitation: fresh-imaged Windows OS
+
+A **clean, freshly imaged Windows OS installation** (no Rust, no Node, nothing else preinstalled at the OS level) was **not** available to run in this environment:
+- Windows Sandbox (`Containers-DisposableClientVM`) is present but **Disabled** (enabling it requires a reboot, which was avoided so as not to interrupt an active game/session);
+- WSL2 cannot start (`hypervisorlaunchtype` off / HCS Hyper-V unavailable), and WSL1 import failed before a WSL update; Hyper-V changes/reboots were intentionally avoided;
+- the only existing VMware VMs are the live RouterOS CHR lab and an EVE-NG VM — neither is a clean Windows machine — and no clean Windows ISO is available locally.
+
+The Windows tests above therefore prove **static CRT / system-only PE imports**, **clean empty user profile**, and **no toolchain/runtime directories in PATH or HOME** — a strong compatibility proof, but **not** a fresh-OS installation test. Run the exact Release binary on a fresh Windows Sandbox or clean Windows VM to close that specific item:
+
+```powershell
+# On a fresh Windows machine (replace <URL> with the published release download URL):
+Invoke-WebRequest <URL_WINBOX_MCP_EXE> -OutFile C:\Temp\winbox-mcp.exe
+Invoke-WebRequest <URL_SHA256SUMS> -OutFile C:\Temp\SHA256SUMS.txt
+(Get-FileHash C:\Temp\winbox-mcp.exe -Algorithm SHA256).Hash.ToLower()
+# Compare with the winbox-mcp.exe line in SHA256SUMS.txt, then double-click winbox-mcp.exe
+# and also run the CLI checks (no Python/Rust required):
+C:\Temp\winbox-mcp.exe --version
+C:\Temp\winbox-mcp.exe --detect-agents
+```
+
+## 4. Published GitHub Release download verification (PASSED)
+
+- **Release:** <https://github.com/arthursyss/winbox-mcp/releases/tag/v0.1.0> (tag `v0.1.0` on commit `332f157`, published non-draft by workflow run <https://github.com/arthursyss/winbox-mcp/actions/runs/52613520350>, overall conclusion **success**).
+- **CI gates on that exact tag:** Linux musl build + offline `debian:12-slim` container acceptance passed in **3m58s**; Windows CRT-static PE/import checks and clean-HOME smoke tests passed in **5m1s**; release publication job passed in **32s**. (Only informational annotations: GitHub forcing Node 24 runtime for `actions/checkout@v4` / `upload-artifact@v4`.)
+- Downloaded all three release assets into a fresh directory. Both match `SHA256SUMS.txt` byte-for-byte:
+  - `winbox-mcp.exe` (13,651,968 bytes): SHA-256 `653b4dc1ef5d4babf4ac5b1ff42d227973d9617b32d7734ca108fb3726478a65` — PE verified system-only imports and passed clean-HOME/minimal-PATH smoke tests in both `--stdio` and auto-pipe modes.
+  - `winbox-mcp` (17,390,408 bytes): SHA-256 `ea93283f2c573870ef23368bd66b3df1dfcff7520c463b1ec13863a6654c9071` — Linux ELF `e_type=3` (static PIE), `PT_INTERP=none`, `DT_NEEDED=none`.
+- **Public unauthenticated downloads:** HTTP `HEAD` requests without credentials/tokens to the public release URLs for `winbox-mcp.exe` and `winbox-mcp` both returned **HTTP 200** with matching content lengths.
+- **Clean Linux VM with the downloaded Release binary:** the `winbox-mcp` file downloaded from the GitHub Release (not the local build) was re-tested inside the same offline, diskless, NIC-less, RAM-only Alpine VM environment with zero Rust/Node/Python: **all checks passed (`FAILS=0`, `ACCEPT_OVERALL=PASS`)**.
+
+Second transcript (downloaded Release binary in clean VM): [`acceptance/linux-release-download-alpine-transcript.txt`](acceptance/linux-release-download-alpine-transcript.txt).
