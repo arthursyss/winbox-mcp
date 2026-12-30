@@ -295,6 +295,18 @@ Repository layout:
 - `scripts/` — static artifact verifier, MCP smoke client, guarded publish helper.
 - `docs/` — [`PROTOCOL.md`](docs/PROTOCOL.md), [`protocol-test-vectors.json`](docs/protocol-test-vectors.json), [`WINBOX4-VISUAL-REFERENCE.md`](docs/WINBOX4-VISUAL-REFERENCE.md) and demo GIFs/screenshots of our GUI.
 
+## Team workflow: protected `main` and automated releases
+
+- **Required CI on every PR to `main` and every push to `main`**: `.github/workflows/ci.yml` runs `cargo test --workspace` and builds the static release binary on both Windows (MSVC static CRT) and Linux (`x86_64-unknown-linux-musl`), plus artifact linkage checks and clean-HOME MCP smoke tests (11 tools).
+- **Branch protection on `main`** (applies to everyone, including admins via `enforce_admins`): merges require both checks green (`CI - Linux static musl + tests` and `CI - Windows CRT-static + tests`) and an up-to-date branch (`strict: true` — use GitHub's *Update branch* button when another PR lands first). **Zero human approvals required**, so collaborators merge their own PRs as soon as CI passes. Force-push and branch deletion are disabled.
+- **Collaborator permissions on personal repos**: GitHub allows at most `write` for collaborators on a user-owned repository (API returns `422 Cannot assign ... permission of admin` for `admin`). With `write` a collaborator can push branches, open/merge PRs and create tags/releases, but cannot edit repo Settings/branch protection/secrets (that requires transferring the repo to a GitHub Organization).
+- **Automated version bump + release PR (works with protected `main`)**:
+  1. `python scripts/prepare_release.py patch` (or `minor` / `major`) — checks the tag does not already exist on origin, branches from latest `origin/main`, bumps `Cargo.toml` and `Cargo.lock`, runs unit tests, pushes branch `release/vX.Y.Z`, opens a PR and turns on **auto-merge (squash)**. Preview safely with `--dry-run`.
+  2. As soon as CI goes green the release PR merges itself into `main`. Then run `python scripts/prepare_release.py --tag-only` locally — it fast-forwards your local `main`, creates annotated tag `vX.Y.Z` and pushes it with your credentials, which triggers `release.yml` normally.
+  - Manual alternative for a version already on `main`: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
+
+---
+
 ## License, attribution and clean-room notice
 
 MIT License — see [`LICENSE`](LICENSE).

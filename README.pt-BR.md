@@ -281,6 +281,18 @@ Estrutura:
 - `scripts/` — verificador estático de ELF/PE, cliente de smoke MCP e helper de publicação com trava de conta.
 - `docs/` — [`PROTOCOL.md`](docs/PROTOCOL.md), vetores de teste JSON, notas visuais medidas e capturas/GIF da nossa GUI.
 
+## Fluxo em equipe: `main` protegida e releases automatizadas
+
+- **CI obrigatório em todo PR para `main` e push na `main`**: `.github/workflows/ci.yml` roda `cargo test --workspace` e compila o binário release estático tanto no Windows (MSVC static CRT) quanto no Linux (`x86_64-unknown-linux-musl`), além de checar linkagem e rodar smoke test MCP com HOME limpo (11 tools).
+- **Proteção da `main`** (vale para todos, inclusive admins via `enforce_admins`): só faz merge quando os dois checks passam (`CI - Linux static musl + tests` e `CI - Windows CRT-static + tests`) e a branch está atualizada (`strict: true` — use o botão *Update branch* do GitHub quando outro PR entrar antes). **Zero aprovação humana obrigatória**, então cada colaborador mergeia seu próprio PR assim que o CI fica verde. Force-push e apagar a `main` ficam bloqueados.
+- **Permissão de colaborador em repo pessoal:** o GitHub limita colaborador de conta pessoal ao papel `write` (a API responde `422 Cannot assign ... permission of admin` para `admin`). Com `write`, o colaborador envia branches, abre e mergeia PRs e cria tags/Releases — mas não altera Settings, proteção de branch ou secrets (para dar papel Admin/Owner precisa transferir o repositório para uma Organization gratuita do GitHub).
+- **Bump automático de versão + PR de release (funciona com `main` protegida)**:
+  1. `python scripts/prepare_release.py patch` (ou `minor` / `major`) — confere que a tag ainda não existe no origin, cria a branch `release/vX.Y.Z` a partir da `origin/main` atualizada, atualiza `Cargo.toml` e `Cargo.lock`, roda os testes, sobe a branch, abre o PR e ativa o **auto-merge (squash)**. Use `--dry-run` para só ver o plano.
+  2. Assim que o CI ficar verde, o PR de release mergeia sozinho na `main`. Então rode localmente `python scripts/prepare_release.py --tag-only` — ele dá pull `--ff-only` na `main`, cria a tag anotada `vX.Y.Z` e faz push com suas credenciais (disparando o `release.yml` normalmente, sem bloqueio de token de bot).
+  - Alternativa manual quando a versão já está na `main`: `git tag -a vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
+
+---
+
 ## Licença, atribuições e clean-room
 
 Licença MIT — veja [`LICENSE`](LICENSE).

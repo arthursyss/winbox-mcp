@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci-linux:
+    name: CI - Linux static musl + tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Cargo.lock matches workspace version
+        run: |
+          python3 - <<'PY'
+          import re, tomllib
+          from pathlib import Path
+          cargo = tomllib.loads(Path("Cargo.toml").read_text())
+          ver = cargo["workspace"]["package"]["version"]
+          lock = Path("Cargo.lock").read_text()
+          for pkg in ("winbox-mcp", "winbox-protocol"):
+              m = re.search(r'\[\[package\]\]\nname = "' + pkg + r'"\nversion = "([^"]+)"', lock)
+              assert m and m.group(1) == ver, f"{pkg} lock version {m.group(1) if m else None} != {ver}; run cargo check and commit Cargo.lock"
+          print("Cargo.lock in sync with workspace version", ver)
+          PY
+      - name: Install musl cross tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools file
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Add musl target
+        run: rustup target add x86_64-unknown-linux-musl
+      - name: Build x86_64-unknown-linux-musl (static)
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --target x86_64-unknown-linux-musl --bin winbox-mcp
+          mkdir -p dist-linux
+          cp target/x86_64-unknown-linux-musl/release/winbox-mcp dist-linux/winbox-mcp
+          chmod 755 dist-linux/winbox-mcp
+      - name: Verify ELF static linkage and smoke test stdio
+        run: |
+          python3 scripts/verify_artifacts.py verify-linux dist-linux/winbox-mcp
+          python3 scripts/smoke_mcp.py dist-linux/winbox-mcp
+          python3 scripts/smoke_mcp.py dist-linux/winbox-mcp --no-stdio-flag
+
+  ci-windows:
+    name: CI - Windows CRT-static + tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build x86_64-pc-windows-msvc with static CRT
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --bin winbox-mcp
+          New-Item -ItemType Directory -Force dist-win | Out-Null
+          Copy-Item target/release/winbox-mcp.exe dist-win/winbox-mcp.exe
+      - name: Verify PE imports and smoke MCP in clean HOME
+        shell: pwsh
+        run: |
+          python scripts/verify_artifacts.py verify-windows dist-win/winbox-mcp.exe
+          python scripts/smoke_mcp.py dist-win/winbox-mcp.exe
+          python scripts/smoke_mcp.py dist-win/winbox-mcp.exe --no-stdio-flag
