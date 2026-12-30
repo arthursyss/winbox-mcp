@@ -154,6 +154,140 @@ pub fn default_config_path() -> PathBuf {
         .join("config.toml")
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ActiveSessionFile {
+    pub pid: u32,
+    pub updated_at_unix: u64,
+    pub active_profile: String,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileConfig>,
+}
+
+pub fn active_session_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("active-session.toml")
+}
+
+pub fn save_active_session(
+    config_path: &Path,
+    active_profile: &str,
+    profiles: &BTreeMap<String, ProfileConfig>,
+) -> Result<(), String> {
+    let path = active_session_path(config_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let updated_at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let on_disk = ConfigFile::load_from_path(config_path).ok();
+    let mut clean_profiles = profiles.clone();
+    for (name, p) in clean_profiles.iter_mut() {
+        let same_in_config = on_disk.as_ref().and_then(|c| c.profiles.get(name))
+            .map(|disk_p| disk_p.host == p.host && disk_p.username == p.username)
+            .unwrap_or(false);
+        if same_in_config || p.password_env.is_some() {
+            p.password = None;
+        }
+    }
+    let payload = ActiveSessionFile {
+        pid: std::process::id(),
+        updated_at_unix,
+        active_profile: active_profile.to_string(),
+        profiles: clean_profiles,
+    };
+    let body = toml::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        std::io::Write::write_all(&mut f, body.as_bytes()).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    }
+    if let Err(first_err) = std::fs::rename(&tmp, &path) {
+        if let Err(copy_err) = std::fs::copy(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot replace {} (rename: {first_err}; copy: {copy_err})", path.display()));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn pid_is_alive_uncached(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH", "/FI", &format!("PID eq {pid}")])
+            .output();
+        if let Ok(out) = out {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            for line in txt.lines() {
+                let fields: Vec<&str> = line.split("\",\"").collect();
+                if fields.len() >= 2 {
+                    let p_field = fields[1].trim_matches('"').trim();
+                    if p_field == pid.to_string() { return true; }
+                }
+            }
+            return false;
+        }
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        PathBuf::from(format!("/proc/{pid}")).exists()
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static CACHE: OnceLock<Mutex<(u32, Instant, bool)>> = OnceLock::new();
+    if let Some(lock) = CACHE.get() {
+        if let Ok(g) = lock.lock() {
+            if g.0 == pid && g.1.elapsed() < Duration::from_secs(5) { return g.2; }
+        }
+    }
+    let alive = pid_is_alive_uncached(pid);
+    let now = Instant::now();
+    if let Some(lock) = CACHE.get() {
+        if let Ok(mut g) = lock.lock() { *g = (pid, now, alive); }
+    } else {
+        let _ = CACHE.set(Mutex::new((pid, now, alive)));
+    }
+    alive
+}
+
+pub fn load_active_session(config_path: &Path) -> Option<ActiveSessionFile> {
+    let path = active_session_path(config_path);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed = toml::from_str::<ActiveSessionFile>(&raw).ok()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let fresh = parsed.updated_at_unix > 0 && now.saturating_sub(parsed.updated_at_unix) <= 86_400;
+    if !fresh || !pid_is_alive(parsed.pid) {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(parsed)
+}
+
+pub fn remove_active_session(config_path: &Path) {
+    let _ = std::fs::remove_file(active_session_path(config_path));
+}
+
 #[derive(Debug, Serialize)]
 pub struct ProfileSummary {
     pub name: String,
@@ -206,6 +340,33 @@ allow_shell = false
 "#;
 
     #[test]
+    fn active_session_ignores_dead_pid_or_expired_and_strips_disk_password() {
+        let dir = std::env::temp_dir().join(format!("wb-active-sec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let mut cfg: ConfigFile = toml::from_str(SAMPLE).unwrap();
+        std::fs::write(&cfg_path, toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        let mut live = BTreeMap::new();
+        live.insert("isp_a".to_string(), cfg.profiles["isp_a"].clone());
+        save_active_session(&cfg_path, "isp_a", &live).unwrap();
+        let raw_saved = std::fs::read_to_string(active_session_path(&cfg_path)).unwrap();
+        assert!(!raw_saved.contains("password = "), "config-known password was duplicated into active-session.toml: {raw_saved}");
+        assert!(load_active_session(&cfg_path).is_some());
+
+        let dead = raw_saved.replace(&format!("pid = {}", std::process::id()), "pid = 4294967292");
+        std::fs::write(active_session_path(&cfg_path), &dead).unwrap();
+        assert!(load_active_session(&cfg_path).is_none());
+        assert!(!active_session_path(&cfg_path).exists(), "stale file from dead pid should be cleaned up");
+
+        save_active_session(&cfg_path, "isp_a", &live).unwrap();
+        let mut parsed: ActiveSessionFile = toml::from_str(&std::fs::read_to_string(active_session_path(&cfg_path)).unwrap()).unwrap();
+        parsed.updated_at_unix = 1;
+        std::fs::write(active_session_path(&cfg_path), toml::to_string_pretty(&parsed).unwrap()).unwrap();
+        assert!(load_active_session(&cfg_path).is_none());
+        let _ = cfg.profiles.remove("nonexistent");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
     fn parses_multiple_profiles_and_selects_default_or_named() {
         let cfg: ConfigFile = toml::from_str(SAMPLE).unwrap();
         assert_eq!(cfg.select_name(None).unwrap(), "isp_a");
@@ -225,5 +386,22 @@ allow_shell = false
         assert_eq!(cfg.profiles["isp_b"].resolve_password().unwrap(), "env-pass-123");
         std::env::remove_var("TEST_ONLY_WINBOX_MCP_PW_B");
         assert!(cfg.profiles["isp_b"].resolve_password().unwrap_err().contains("TEST_ONLY_WINBOX_MCP_PW_B"));
+    }
+
+    #[test]
+    fn active_session_file_roundtrip_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("wb-active-sess-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let cfg: ConfigFile = toml::from_str(SAMPLE).unwrap();
+        let mut live = BTreeMap::new();
+        live.insert("gui_admin_10_0_0_99".to_string(), cfg.profiles["isp_a"].clone());
+        save_active_session(&cfg_path, "gui_admin_10_0_0_99", &live).unwrap();
+        let loaded = load_active_session(&cfg_path).expect("active session must load");
+        assert_eq!(loaded.active_profile, "gui_admin_10_0_0_99");
+        assert!(loaded.profiles.contains_key("gui_admin_10_0_0_99"));
+        remove_active_session(&cfg_path);
+        assert!(load_active_session(&cfg_path).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

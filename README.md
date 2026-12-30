@@ -12,7 +12,7 @@
 WinboxMCP speaks MikroTik's proprietary **WinBox M2** protocol over TCP **8291** (EC-SRP5 Curve25519 handshake, AES-128-CBC + HMAC-SHA1 records, M2 TLV, gzip file download and runtime `.jg` GUI schema parsing for field labels), discovers neighbors over **MNDP** (UDP **5678**), and can execute diagnostic commands over **SSH** — without requiring MikroTik's WinBox at runtime and without bundling any MikroTik code, logos or bitmaps.
 
 It exposes the same `RouterManager` core through two interfaces:
-- an **MCP stdio server** for AI agents (Kimi Code, Claude Code, Codex, Cursor, or any MCP stdio client);
+- an **MCP stdio server** for AI agents (Kimi Code, Antigravity / `agy`, Claude Code, Codex, Cursor, or any MCP stdio client);
 - a **native GUI** (`egui`/`eframe`) styled after WinBox 4 dark, with a login screen, MNDP neighbor discovery, live themes and a Pixel Art mode.
 
 **One downloadable binary per OS. No Rust, Node, Python, runtime, DLL redistributable or installer.**
@@ -78,6 +78,7 @@ On first execution (GUI, `--stdio` server, `--setup` or `--install`), if `~/.win
 | Agent | Config file written | Format / key |
 | --- | --- | --- |
 | **Kimi Code** | `~/.kimi-code/mcp.json` (or `$KIMI_CODE_HOME/mcp.json`) | JSON `mcpServers.winbox` |
+| **Antigravity (`agy`)** | `~/.gemini/config/mcp_config.json` | JSON `mcpServers.winbox` |
 | **Claude Code** | `~/.claude.json` | JSON `mcpServers.winbox` |
 | **Codex** | `~/.codex/config.toml` | TOML `[mcp_servers.winbox]` |
 | **Cursor** | `~/.cursor/mcp.json` | JSON `mcpServers.winbox` |
@@ -106,8 +107,8 @@ winbox-mcp --setup
 # Non-interactive setup: registers ALL detected agents:
 winbox-mcp --setup --yes
 
-# Register only specific agents (aliases: kimi, claude, codex, cursor):
-winbox-mcp --install kimi-code,cursor
+# Register only specific agents (aliases: kimi, agy / antigravity, claude, codex, cursor):
+winbox-mcp --install kimi-code,agy,cursor
 
 # Custom config path:
 winbox-mcp --config /path/to/config.toml --setup
@@ -139,6 +140,10 @@ If you prefer editing files by hand, use `--stdio` so the agent never opens a GU
 ```
 
 On Linux, `"command": "/home/you/.local/winbox-mcp/winbox-mcp"`. In headless Kimi runs with project-level config, see Kimi's workspace-trust docs or use the user-level file above.
+
+### Antigravity (`agy`) — `~/.gemini/config/mcp_config.json`
+
+Same JSON shape as Kimi Code (`{"mcpServers": {"winbox": {"command": "...", "args": ["--stdio"]}}}`), or run `winbox-mcp --install agy` (alias `antigravity`). Restart/reload Antigravity after updating the config.
 
 ### Claude Code
 
@@ -197,26 +202,78 @@ allow_dangerous_commands = false
 
 ---
 
-## 6. MCP tools (11)
+## 6. MCP tools (30)
+
+### Profiles & discovery (2)
 
 | Tool | What it does | Notable arguments |
 | --- | --- | --- |
 | `router_list_profiles` | Lists configured profiles (no secrets) and config path/errors | none |
 | `router_list_neighbors` | MNDP/WinBox discovery neighbors | `discover_l2` (active UDP 5678 probe ~4s) |
+
+### Domain M2 queries (11)
+
+| Tool | What it does | Notable arguments |
+| --- | --- | --- |
 | `router_get_interfaces` | Interfaces via M2 `CMD_GETALL` with `.jg` schema labels | `limit`, `contains` |
 | `router_get_routes` | Routing table | `limit`, `contains` |
 | `router_get_firewall_rules` | IPv4 firewall filter rules | `chain`, `limit`, `contains` |
 | `router_get_pppoe_active` | Active PPP/PPPoE sessions | `limit`, `contains` |
 | `router_get_dhcp_leases` | DHCP server leases | `limit`, `contains` |
-| `router_run_command` | RouterOS CLI over SSH exec, structured `stdout`/`stderr`/`exit_status` | `command` (required), `timeout_secs` |
+| `router_get_arp` | ARP table entries | `limit`, `contains` |
+| `router_get_users` | RouterOS users (passwords never exposed) | `limit`, `contains` |
+| `router_get_files` | Files stored on router | `limit`, `contains` |
+| `router_get_packages` | Installed RouterOS packages | `limit`, `contains` |
+| `router_get_system_info` | Aggregated resource, identity, clock, and RouterBOARD info | none |
+| `router_get_interface_traffic` | Live Tx/Rx bps and pps counters for an interface | `interface` |
+
+### Generic M2 map & singleton CRUD (6)
+
+| Tool | What it does | Notable arguments |
+| --- | --- | --- |
+| `router_query_map` | Query any RouterOS M2 map by `handler_title` or `path` | `path` or `handler_title`, `limit`, `contains` |
 | `router_add_item` | Create a configuration item via M2 `CMD_ADDOBJ` (`handler_title` such as `Bridge`, or `path`) | `fields` (required), `path` or `handler_title` |
 | `router_update_item` | Update items via M2 `CMD_SETOBJ` (`{"disabled": true}` or `{"comment": "..."}`) | `item_ids` and `fields` (required), `path` or `handler_title` |
 | `router_remove_item` | Remove items via M2 `CMD_REMOVEOBJ` — **refuses without explicit confirmation** | `item_ids` (required), `confirm: true` (required), `path` or `handler_title` |
+| `router_get_singleton` | Read a RouterOS singleton object (e.g. Identity, DNS, NTP, Clock) | `path` or `handler_title` |
+| `router_set_singleton` | Update a RouterOS singleton object via M2 `CMD_SETOBJ` | `fields` (required), `path` or `handler_title` |
+
+### Pure-M2 diagnostics with SSH fallback (6)
+
+| Tool | What it does | Notable arguments |
+| --- | --- | --- |
+| `router_ping` | ICMP ping test (pure-M2 with SSH fallback) | `target` (required), `count`, `src_address`, `interface`, `size` |
+| `router_traceroute` | Traceroute diagnostic (pure-M2 with SSH fallback) | `target` (required), `count`, `src_address` |
+| `router_torch` | Real-time packet/traffic torch capture (pure-M2 with SSH fallback) | `interface` (required), `duration_secs` |
+| `router_cpu_profile` | CPU usage profiler by subsystem (pure-M2 with SSH fallback) | `duration` |
+| `router_ip_scan` | Subnet ARP/IP scan (pure-M2 with SSH fallback) | `interface` (required), `address_range` |
+| `router_wol` | Wake-on-LAN magic packet (pure-M2 with SSH fallback) | `mac` (required), `interface` |
+
+### Operational & export tools (5)
+
+| Tool | What it does | Notable arguments |
+| --- | --- | --- |
+| `router_export_config` | Export RouterOS `.rsc` configuration via `/export` | `compact`, `show_sensitive` |
+| `router_create_backup` | Trigger `.backup` archive creation on router | `name`, `dont_encrypt` |
+| `router_reset_counters` | Reset counters on an M2 map/item (e.g. interface or firewall counters) | `path` or `handler_title`, `item_ids` |
+| `router_doit` | Execute a RouterOS M2 action/command verb (`CMD_DOIT`) on a path | `path` or `handler_title`, `fields` |
+| `router_run_command` | Guarded RouterOS CLI over SSH exec, structured `stdout`/`stderr`/`exit_status` | `command` (required), `timeout_secs` |
+
+### Code Mode — sandboxed Rhai scripting (2)
+
+Default MCP mode is **`--mcp-mode hybrid`** (**32 tools**: all 30 classic tools + the 2 Code Mode tools below). **Code Mode is always available in every mode** (`--mcp-mode full` also includes all 32 tools; `--code-mode` / `--mcp-mode code` runs compact mode with **only the 2 Code Mode tools** for ~90% fewer tool-schema tokens). Recoverable tool errors (excluding `config`, `authentication`, `permission`, `invalid_params` and `mode_restricted` denials) include a `code_mode_recovery` hint nudging agents to discover live `.jg` schemas and `wb.*` helpers via `router_search_api` and recover via `router_execute_code`.
+
+| Tool | What it does | Notable arguments |
+| --- | --- | --- |
+| `router_search_api` | Search the typed `wb.*` Rhai API catalog and live `.jg.gz` RouterOS schemas (falls back gracefully when offline) | `query`, `category`, `profile`, `include_router_schemas` |
+| `router_execute_code` | Run sandboxed pure-Rust **Rhai** scripts against the router (`wb.interfaces()`, `wb.routes()`, `wb.ping(...)`, `wb.get_singleton(...)`, etc.) in a single turn with strict ops/call/timeout limits | `code` (required), `profile`, `allow_writes` (default `false`), `dry_run` (default `false`), `safe_mode`, `timeout_secs` |
+
+Code Mode runs inside a pure-Rust Rhai sandbox (no host filesystem, OS, process, or network access; `eval` disabled). Mutating calls are blocked unless `allow_writes: true` or `dry_run: true` (preview planned mutations without touching the router). You can also register agents directly in Code Mode via `winbox-mcp --install agy --code-mode` or use the checkbox in the **Agents** modal and **Agent Chat** banner.
 
 Every list tool accepts `profile`, `limit` (default 50, max 1000) and case-insensitive `contains`. Results return both `structuredContent` and pretty JSON text. Failures return `isError: true` with structured `{kind, message, hint}` (`config`, `profile`, `connection`, `auth`, `permission`, `timeout`, `protocol`, `ssh`, ...).
 
 **Safety defaults:**
-- M2 read tools are read-only (`CMD_GETALL`); the three write tools above explicitly modify configuration (`router_remove_item` never touches the router unless `confirm` is boolean `true`).
+- M2 read tools are read-only (`CMD_GETALL` / `CMD_GETOBJ`); the CRUD, singleton-write, backup, counter-reset, and `router_doit` tools explicitly modify/act on router state (`router_remove_item` never touches the router unless `confirm` is boolean `true`).
 - `router_run_command` blocks `reset-configuration`, `reboot`, `shutdown`, `halt` and `system package uninstall` unless `allow_dangerous_commands = true` is explicitly set in the profile.
 - Profiles can set `allow_shell = false` to disable shell execution completely.
 
@@ -228,10 +285,17 @@ Every list tool accepts `profile`, `limit` (default 50, max 1000) and case-insen
 
 - **Login screen**: custom geometric emblem (no MikroTik assets), `Connect to`, `Login`, masked `Password`, `remember password`, `Workspace`, `Connect` and `open in new`. Right pane tabs `Saved` (config profiles + saved logins) and `Neighbors` (live MNDP discovery). Click a row to fill the form; double-click to connect. Auth errors show a coral banner without revealing secrets.
 - **Sessions**: top-bar session tabs with green/red/amber status dot, `+` opens the login screen for a new session without closing current ones, RouterOS version badge, green/red connection indicator.
-- **Navigation & tables**: collapsible sidebar tree with menu search (`Interface`, `Bridge`, `IP` → Addresses/Firewall/Routes/DNS/DHCP, `IPv6`, `PPP`, `Routing`, `System`, `Queues`, `Tools`, `Terminal`, `Log`, `Neighbors`); horizontal section tabs; sub-tabs (`Filter Rules`, `NAT`, ...); proportional columns, alternating rows, hover, selection, click-to-sort headers, text filter and **Columns** visibility picker; `running`/`disabled` badges; Actions side panel and status footer.
+- **Navigation & fixed-screen tabbed layout (WinBox 4 parity)**: collapsible sidebar tree with menu search (`Interface`, `Bridge`, `IP` → Addresses/Firewall/Routes/DNS/DHCP, `IPv6`, `PPP`, `Routing`, `System`, `Queues`, `Tools`, `Terminal`, `Log`, `Neighbors`); fixed-screen tabbed layout (each section opens in a tabbed workspace view with sub-tabs such as `Filter Rules`, `NAT`, `Traffic`); multi-`.jg.gz` schema loading at runtime for RouterOS field labels and enums; proportional columns, alternating rows, hover, selection, click-to-sort headers, text filter and **Columns** visibility picker; `running`/`disabled` badges; Actions side panel; keyboard shortcuts (`F5` refresh, `Delete` remove selected, `Esc` close dialog/clear selection); and a live statusbar showing telemetry plus dual CPU/RAM sparklines.
+- **WinBox 4 parity screens, singletons & operations**:
+  - **Editable singletons**: `System → Identity`, `System → Clock`, `IP → DNS Settings`, `System → Note`, `System → Watchdog`, `System → NTP Client`, `IP / Bridge Settings`, `IP → Cloud`, `Tools → Email`, `Tools → MAC Server`, `Tools → RoMON`, `System → License`, and `System → Check For Updates`.
+  - **Live traffic & streaming tools**: `Interfaces → Traffic` live dual-series Tx/Rx bps/pps graph; pure-M2 streaming `Tools` (`Ping`, `Traceroute`, `Torch`, `IP Scan`, `Profile`, `Wake on LAN`); and `Tools → Code Mode` fixed-tab Rhai script runner with presets, `Dry-run` / `Allow writes` toggles, JSON/Logs/Mutations output tabs, and API search.
+  - **Files, exports, actions & session safety**: `Files` Backup/Restore/Download; `System → Export Config` (`.rsc`) & `Password`; `Reset Counters`, `DHCP Make Static`, `Renew`, and `Release`; plus `Undo` / `Redo` / `Safe Mode` toolbar controls.
 - **Core reuse**: GUI calls the exact same `RouterManager` (`query_domain`, `run_command_tool`, `with_client`) as MCP tools on a background Tokio runtime. Custom login credentials become in-memory profiles via `register_runtime_profile` (nothing written to `config.toml` unless you use save options).
 - **Real CRUD tables (WinBox M2 writes, same core as MCP)**: on the map-backed screens — `Interfaces`, `Bridge`, `IP → Addresses`, `IP → Firewall` (`Filter Rules` and `NAT` sub-tabs), `IP → Routes` and `IP → DHCP Leases` — the toolbar works like WinBox 4: `+ New` opens a schema-driven form (fields from `.jg` schema via `schema_fields_for_map`) with `Cancel`, `Apply` (keeps dialog open, greys out until dirty, modified labels turn blue) and `OK`; double-click a row (or `Properties` in Actions / right-click menu) opens `Properties` pre-filled; single-click selects (blue highlight, footer `[x] n selected`), **Ctrl+click** multi-selects, right-click opens the contextual menu (`Properties`, `Comment`, `Enable`, `Disable`, `Remove`, `Table settings`); `Enable` and `Disable` are both enabled when rows are selected, `Comment` edits comment(s) in bulk, and `Remove` shows a `Confirmation needed` modal (`Do not ask again` option) before calling `remove_map_items`. Success and router errors appear both in toasts (bottom-right, WinBox style) and inside the dialog without closing on error, and tables auto-refresh after writes. Read-only/KV screens (`Resources`, `Clock`, `Log`, `Connections`, non-main sub-tabs) keep `New` disabled with an explanatory tooltip. Limitations of schema-driven forms: enum fields (`chain`, `action`) offer common presets but optional reference fields (for example numeric `interface` reference IDs on IP Addresses) are plain inputs; Bridge CRUD and payload flow are live-tested on RouterOS 7.24.
-- **Integrated Agent Chat (right-side `Chat` dock)**: default provider is now **Kimi CLI (login do PC)** — launches your locally installed Kimi Code CLI (`node .../@moonshot-ai/kimi-code/dist/main.mjs -p --stdin --output-format stream-json`, docs: [getting started](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html), [kimi command](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html)) reusing the OAuth login in `~/.kimi-code` and the `mcp.json` server registrations, so **no API key is needed**. Multi-turn memory uses a dedicated Kimi CLI session (`-S <session_id>` parsed from `session.resume_hint` stream-json events); it never hijacks `-c` from your interactive terminal. **Cancel** aborts the child process (`kill_on_drop`), and switching to `Limpar` also resets the session. A **Modelo** dropdown below the provider lists every model alias from `~/.kimi-code/config.toml` (passed to the CLI via `-m`; switching starts a fresh chat session so the model applies cleanly) and persists in `chat-settings.toml`. The status chip shows green `login local` when the CLI is found, or `CLI nao achado` if you need `npm install -g @moonshot-ai/kimi-code` (Node ≥ 22.19). Also available via the dropdown: native HTTP API loop with the exact same tool definitions and `tools::dispatch` core entry point as the MCP server (**Kimi / Moonshot API**, **OpenAI**, **OpenRouter**, **Ollama local (no API key needed)** and **Anthropic Claude**), multi-round tool calls, quick prompts, selectable/copyable answers and memory-only API key (never saved to disk; Base URL/model saved in `~/.winbox-mcp/chat-settings.toml`). Open from the top-bar **Chat** button or CLI `winbox-mcp --chat --chat-prompt "Quais interfaces estao ativas?"`.
+- **Integrated Agent Chat (right-side `Chat` dock)**: supports local-login CLI agents (**`Kimi CLI`** as default and **`Antigravity CLI (agy)`**) with **no API key needed**:
+  - **`Kimi CLI (login do PC)`**: launches your locally installed Kimi Code CLI (`node .../@moonshot-ai/kimi-code/dist/main.mjs -p --stdin --output-format stream-json`, docs: [getting started](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/getting-started.html), [kimi command](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html)), reusing `~/.kimi-code` OAuth and `mcp.json` servers, with dedicated session memory (`-S <session_id>` from `session.resume_hint`) and a model selector populated from `~/.kimi-code/config.toml` (`-m`).
+  - **`Antigravity CLI (agy)`**: launches `agy -p --output-format stream-json`, reuses your local Antigravity auth and `~/.gemini/config/mcp_config.json` servers, loads a cached `agy models` selector in the background, and preserves multi-turn session memory via `--conversation`.
+  - **Cancel** aborts the child process (`kill_on_drop`), and `Limpar` resets the active conversation session. Also available in the provider dropdown: native HTTP API loop with all 30 tool definitions and `tools::dispatch` (**Kimi / Moonshot API**, **OpenAI**, **OpenRouter**, **Ollama local (no API key needed)** and **Anthropic Claude**), multi-round tool calls, quick prompts, selectable/copyable answers and memory-only API key (never saved to disk; Base URL/model saved in `~/.winbox-mcp/chat-settings.toml`). Open from the top-bar **Chat** button or CLI `winbox-mcp --chat --chat-prompt "Quais interfaces estao ativas?"`.
 - **Persistent streaming Terminal + continuous Live Log**: replaces the old one-SSH-connection-per-command model. `New Terminal` reuses **one persistent SSH connection** and opens concurrent **non-PTY `exec` channels** per command: `/ping` keeps streaming rows live while the UI stays responsive and you can issue other commands. **Ctrl+C** aborts only the running exec channels without dropping the SSH connection — the next command answers immediately in the same session. Non-PTY avoids RouterOS interactive ANSI cursor-probe stalls and gives clean plain-text output. Includes Up/Down command history, Reconnect, Clear view and auto-scroll toggle. Sidebar **Log** (or `Live Log ao vivo` inside Terminal) opens a continuous **`/log print follow`** stream (verified on RouterOS 7.24 to emit initial history and stream new entries in real time), with local filter and `Parar live`/`Iniciar live` controls that close/reopen the follow channel so streaming never silently stalls. CLI helpers: `winbox-mcp --profile lab_chr --open-screen terminal --term-cmd "/ping 192.168.23.2"`.
 - **Shell safety**: Interactive shell commands and Live Log use the persistent SSH session manager (`allow_shell = false` in a profile disables them and the safety guards remain active for `router_run_command` in MCP). `New`/`Properties`/`Enable`/`Disable`/`Remove` write through `add_map_item`/`update_map_items`/`remove_map_items` on `RouterManager` — the exact functions behind the three write MCP tools.
 
@@ -291,13 +355,13 @@ python scripts/smoke_mcp.py target/release/winbox-mcp --no-stdio-flag
 
 Repository layout:
 - `crates/winbox-protocol` — clean-room protocol crate (`#![forbid(unsafe_code)]`): EC-SRP5, AES/HMAC, framing, M2 TLV, `.jg` parser, MNDP.
-- `crates/winbox-mcp` — `RouterManager`, MCP stdio server, 11 tools, SSH exec, TOML themes, `egui` GUI and `plugplay` registration.
+- `crates/winbox-mcp` — `RouterManager`, MCP stdio server, 30 tools, SSH exec, TOML themes, `egui` GUI and `plugplay` registration.
 - `scripts/` — static artifact verifier, MCP smoke client, guarded publish helper.
 - `docs/` — [`PROTOCOL.md`](docs/PROTOCOL.md), [`protocol-test-vectors.json`](docs/protocol-test-vectors.json), [`WINBOX4-VISUAL-REFERENCE.md`](docs/WINBOX4-VISUAL-REFERENCE.md) and demo GIFs/screenshots of our GUI.
 
 ## Team workflow: protected `main` and automated releases
 
-- **Required CI on every PR to `main` and every push to `main`**: `.github/workflows/ci.yml` runs `cargo test --workspace` and builds the static release binary on both Windows (MSVC static CRT) and Linux (`x86_64-unknown-linux-musl`), plus artifact linkage checks and clean-HOME MCP smoke tests (11 tools).
+- **Required CI on every PR to `main` and every push to `main`**: `.github/workflows/ci.yml` runs `cargo test --workspace` and builds the static release binary on both Windows (MSVC static CRT) and Linux (`x86_64-unknown-linux-musl`), plus artifact linkage checks and clean-HOME MCP smoke tests (30 tools).
 - **Branch protection on `main`** (applies to everyone, including admins via `enforce_admins`): merges require both checks green (`CI - Linux static musl + tests` and `CI - Windows CRT-static + tests`) and an up-to-date branch (`strict: true` — use GitHub's *Update branch* button when another PR lands first). **Zero human approvals required**, so collaborators merge their own PRs as soon as CI passes. Force-push and branch deletion are disabled.
 - **Collaborator permissions on personal repos**: GitHub allows at most `write` for collaborators on a user-owned repository (API returns `422 Cannot assign ... permission of admin` for `admin`). With `write` a collaborator can push branches, open/merge PRs and create tags/releases, but cannot edit repo Settings/branch protection/secrets (that requires transferring the repo to a GitHub Organization).
 - **Automated version bump + release PR (works with protected `main`)**:

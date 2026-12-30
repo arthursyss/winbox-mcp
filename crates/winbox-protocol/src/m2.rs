@@ -21,10 +21,18 @@ pub const STD_FILTER: u32 = 0xFE000C;
 
 pub const CMD_SETOBJ: u32 = 0xFE0003;
 pub const CMD_GETALL: u32 = 0xFE0004;
+pub const CMD_ADDOBJ: u32 = 0xFE0005;
+pub const CMD_REMOVEOBJ: u32 = 0xFE0006;
+pub const CMD_MOVEOBJ: u32 = 0xFE0007;
 pub const CMD_GETPOLICIES: u32 = 0xFE0001;
 pub const CMD_GET: u32 = 0xFE000D;
+pub const CMD_SET: u32 = 0xFE000E;
+pub const CMD_START: u32 = 0xFE000F;
+pub const CMD_POLL: u32 = 0xFE0010;
+pub const CMD_CANCEL: u32 = 0xFE0011;
 pub const CMD_SUBSCRIBE: u32 = 0xFE0012;
 pub const CMD_UNSUBSCRIBE: u32 = 0xFE0013;
+pub const CMD_RESET: u32 = 0xFE0016;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Field {

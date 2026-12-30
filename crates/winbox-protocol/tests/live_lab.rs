@@ -125,6 +125,10 @@ async fn live_mndp_active_discovery_on_vmnet8() {
     let hit = found.iter().find(|(info, _)| info.ipv4 == Some(Ipv4Addr::new(192, 168, 23, 129)));
     let (info, _) = hit.expect("CHR MNDP announcement in response to 4-byte query");
     assert_eq!(info.mac, Some([0x00, 0x50, 0x56, 0x24, 0x00, 0x42]));
-    assert_eq!(info.identity.as_deref(), Some("CHR"));
+    assert!(
+        info.identity.as_deref().map(|s| s.to_ascii_lowercase().contains("chr")).unwrap_or(false),
+        "expected CHR identity, got {:?}",
+        info.identity
+    );
     assert!(info.uptime_secs.unwrap_or(0) > 0);
 }

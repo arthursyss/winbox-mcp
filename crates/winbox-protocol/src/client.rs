@@ -5,6 +5,7 @@ use crate::m2::*;
 use flate2::read::GzDecoder;
 use std::collections::VecDeque;
 use std::io::Read;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -158,14 +159,40 @@ impl Client {
 
     pub async fn get_all(&mut self, path: Vec<u32>) -> Result<Vec<Message>> {
         let m = self.call(path, CMD_GETALL, vec![]).await?;
+        extract_std_objs(&m)
+    }
+
+    pub async fn get_all_with_filter(&mut self, path: Vec<u32>, filter_mask: u32) -> Result<Vec<Message>> {
+        let m = self
+            .call(path, CMD_GETALL, vec![Field::new(STD_FILTER, Value::U32(filter_mask))])
+            .await?;
+        extract_std_objs(&m)
+    }
+
+    pub async fn query_start(&mut self, path: Vec<u32>, start_cmd: u32, request_fields: Vec<Field>) -> Result<u64> {
+        let m = self.call(path, start_cmd, request_fields).await?;
         if let Some(err) = m.server_error() {
             return Err(err);
         }
-        match m.get(STD_OBJS) {
-            Some(Value::MsgArray(v)) => Ok(v.clone()),
-            None => Ok(Vec::new()),
-            _ => Err(Error::Format("STD_OBJS present but not a message array".into())),
+        m.get_u64(STD_ID)
+            .ok_or_else(|| Error::Format("query_start reply missing query id (0xFE0001)".into()))
+    }
+
+    pub async fn query_poll(&mut self, path: Vec<u32>, qid: u64) -> Result<Vec<Message>> {
+        let m = self
+            .call(path, CMD_GETALL, vec![Field::new(STD_ID, Value::auto_uint(qid))])
+            .await?;
+        extract_std_objs(&m)
+    }
+
+    pub async fn query_cancel(&mut self, path: Vec<u32>, cancel_cmd: u32, qid: u64) -> Result<()> {
+        let m = self
+            .call(path, cancel_cmd, vec![Field::new(STD_ID, Value::auto_uint(qid))])
+            .await?;
+        if let Some(err) = m.server_error() {
+            return Err(err);
         }
+        Ok(())
     }
 
     pub async fn set_object(&mut self, path: Vec<u32>, object_id: u64, fields: Vec<Field>) -> Result<Message> {
@@ -176,6 +203,39 @@ impl Client {
             return Err(err);
         }
         Ok(m)
+    }
+
+    pub async fn get_singleton(&mut self, path: Vec<u32>) -> Result<Message> {
+        let m = self.call(path, CMD_GET, vec![]).await?;
+        if let Some(err) = m.server_error() {
+            return Err(err);
+        }
+        Ok(m)
+    }
+
+    pub async fn set_singleton(&mut self, path: Vec<u32>, fields: Vec<Field>) -> Result<Message> {
+        let m = self.call(path, CMD_SET, fields).await?;
+        if let Some(err) = m.server_error() {
+            return Err(err);
+        }
+        Ok(m)
+    }
+
+    pub async fn doit(&mut self, path: Vec<u32>, cmd: u32, fields: Vec<Field>) -> Result<Message> {
+        let m = self.call(path, cmd, fields).await?;
+        if let Some(err) = m.server_error() {
+            return Err(err);
+        }
+        Ok(m)
+    }
+
+    pub async fn list_jg_modules(&mut self) -> Result<Vec<String>> {
+        let raw = self.download_file("list").await?;
+        let mut modules = parse_jg_module_list(&raw);
+        if !modules.is_empty() && !modules.iter().any(|m| m == "roteros.jg.gz") {
+            modules.insert(0, "roteros.jg.gz".to_string());
+        }
+        Ok(modules)
     }
 
     pub async fn open_file(&mut self, filename: &str) -> Result<(u64, u64)> {
@@ -225,5 +285,144 @@ impl Client {
             }
         }
         Ok(data)
+    }
+}
+
+fn extract_std_objs(m: &Message) -> Result<Vec<Message>> {
+    if let Some(err) = m.server_error() {
+        return Err(err);
+    }
+    match m.get(STD_OBJS) {
+        Some(Value::MsgArray(v)) => Ok(v.clone()),
+        None => Ok(Vec::new()),
+        _ => Err(Error::Format("STD_OBJS present but not a message array".into())),
+    }
+}
+
+/// Encode an IPv4 or IPv6 literal address into the nested M2 address submessage
+/// used by RouterOS diagnostic tools (ping, traceroute).
+pub fn encode_m2_addr(target: &str) -> Result<Message> {
+    let trimmed = target.trim();
+    if let Ok(ip) = trimmed.parse::<Ipv4Addr>() {
+        return Ok(Message::new()
+            .with(0xFEFF1F, Value::U8(1))
+            .with(0xFEFF20, Value::U32(u32::from_le_bytes(ip.octets()))));
+    }
+    if let Ok(ip) = trimmed.parse::<Ipv6Addr>() {
+        return Ok(Message::new()
+            .with(0xFEFF1F, Value::U8(2))
+            .with(0xFEFF21, Value::Raw16(ip.octets())));
+    }
+    Err(Error::Format(format!("not an IPv4/IPv6 address: {target}")))
+}
+
+/// Parse RouterOS `list` file bytes into deduplicated `<module>.jg.gz` filenames,
+/// putting `roteros.jg.gz` first if present.
+pub fn parse_jg_module_list(raw: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let bytes = text.as_bytes();
+    let mut modules: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"name") {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut j = i + 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        let start = j;
+                        while j < bytes.len() && bytes[j] != quote && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == quote {
+                            let val = text[start..j].trim();
+                            if val.ends_with(".jg") && val.len() > 3 {
+                                let gz = format!("{val}.gz");
+                                if !modules.contains(&gz) {
+                                    modules.push(gz);
+                                }
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if let Some(pos) = modules.iter().position(|m| m == "roteros.jg.gz") {
+        if pos != 0 {
+            let item = modules.remove(pos);
+            modules.insert(0, item);
+        }
+    }
+    modules
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_jg_module_list_extracts_dedups_and_orders_roteros_first() {
+        let sample = br#"
+[
+  { crc: 3884317294, size: 27591, name: "dhcp.jg", unique: "dhcp-3beb7ede7ef1.jg", version: "7.24.8" },
+  { crc: 1111111111, size: 500, name: "icons.png", unique: "icons-123.png", version: "7.24.8" },
+  { crc: 2222222222, size: 12000, name: "ipv6.jg", unique: "ipv6-abcd.jg", version: "7.24.8" },
+  { crc: 3884317294, size: 27591, name: "dhcp.jg", unique: "dhcp-3beb7ede7ef1.jg", version: "7.24.8" },
+  { crc: 4444444444, size: 99999, name: "roteros.jg", unique: "roteros-0001.jg", version: "7.24.8" },
+  { crc: 5555555555, size: 8000, name: 'ppp.jg', unique: 'ppp-0002.jg', version: "7.24.8" },
+  { crc: 6666666666, size: 100, filename: "ignored.jg", name: "splash.bmp", version: "7.24.8" },
+]
+"#;
+        let mods = parse_jg_module_list(sample);
+        assert_eq!(
+            mods,
+            vec![
+                "roteros.jg.gz",
+                "dhcp.jg.gz",
+                "ipv6.jg.gz",
+                "ppp.jg.gz",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_jg_module_list_handles_empty_or_non_jg() {
+        assert!(parse_jg_module_list(b"").is_empty());
+        assert!(parse_jg_module_list(br#"{ name: "winbox.png" }"#).is_empty());
+    }
+
+    #[test]
+    fn encode_m2_addr_encodes_ipv4_ipv6_and_rejects_hostnames() {
+        let v4 = encode_m2_addr(" 192.168.23.129 ").expect("valid IPv4");
+        assert_eq!(v4.get_u64(0xFEFF1F), Some(1));
+        assert_eq!(
+            v4.get(0xFEFF20),
+            Some(&Value::U32(u32::from_le_bytes([192, 168, 23, 129])))
+        );
+        assert!(v4.get(0xFEFF21).is_none());
+
+        let v6 = encode_m2_addr("2001:db8::1").expect("valid IPv6");
+        let expected_v6: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert_eq!(v6.get_u64(0xFEFF1F), Some(2));
+        assert_eq!(v6.get(0xFEFF21), Some(&Value::Raw16(expected_v6.octets())));
+        assert!(v6.get(0xFEFF20).is_none());
+
+        for bad in ["", "   ", "example.com", "192.168.1.1/24", "not-an-ip"] {
+            let err = encode_m2_addr(bad).expect_err("non-IP should be rejected");
+            assert!(matches!(err, Error::Format(_)));
+        }
     }
 }

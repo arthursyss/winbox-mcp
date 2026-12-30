@@ -68,12 +68,13 @@ struct Cli {
     yes: bool,
     detect_agents: bool,
     install: Vec<String>,
+    mcp_mode: winbox_mcp::tools::McpMode,
     help: bool,
     version: bool,
 }
 
 fn parse_args() -> Result<Cli, String> {
-    let mut cli = Cli { stdio: false, gui: false, config: None, theme: None, profile: None, login_tab: None, open_screen: None, open_new: false, chat_open: false, term_cmd: None, chat_prompt: None, setup: false, yes: false, detect_agents: false, install: Vec::new(), help: false, version: false };
+    let mut cli = Cli { stdio: false, gui: false, config: None, theme: None, profile: None, login_tab: None, open_screen: None, open_new: false, chat_open: false, term_cmd: None, chat_prompt: None, setup: false, yes: false, detect_agents: false, install: Vec::new(), mcp_mode: winbox_mcp::tools::McpMode::Hybrid, help: false, version: false };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -92,9 +93,15 @@ fn parse_args() -> Result<Cli, String> {
             "--yes" | "-y" => cli.yes = true,
             "--detect-agents" => cli.detect_agents = true,
             "--install" => {
-                let raw = args.next().ok_or("--install requires agent id(s): kimi-code,claude-code,codex,cursor")?;
+                let raw = args.next().ok_or("--install requires agent id(s): kimi-code,claude-code,codex,cursor,antigravity")?;
                 cli.install.extend(raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
             }
+            "--mcp-mode" => {
+                let raw = args.next().ok_or("--mcp-mode requires hybrid, code, or full")?;
+                cli.mcp_mode = winbox_mcp::tools::McpMode::from_str_opt(&raw)
+                    .ok_or_else(|| format!("invalid --mcp-mode '{raw}' (expected hybrid, code, or full)"))?;
+            }
+            "--code-mode" => cli.mcp_mode = winbox_mcp::tools::McpMode::Code,
             "-h" | "--help" => cli.help = true,
             "-V" | "--version" => cli.version = true,
             other => return Err(format!("unknown argument '{other}' (try --help)")),
@@ -110,11 +117,13 @@ fn print_help() {
     println!("  winbox-mcp [OPTIONS]                 Auto: GUI on double-click, stdio when stdin is a pipe");
     println!("  winbox-mcp --stdio                   Force MCP stdio server (never opens a window)");
     println!("  winbox-mcp --gui                     Force native GUI (Windows double-click / Linux desktop)");
+    println!("  --mcp-mode <hybrid|code|full>        MCP tool mode: hybrid (32 tools, default), code (2 Code Mode tools), or full (32 tools)");
+    println!("  --code-mode                          Shorthand for --mcp-mode code (exposes router_search_api + router_execute_code only)");
     println!();
     println!("PLUG-AND-PLAY (first run creates ~/.winbox-mcp/config.toml with an example profile):");
-    println!("  --detect-agents                      List detected agents (Kimi Code, Claude Code, Codex, Cursor) as JSON");
+    println!("  --detect-agents                      List detected agents (Kimi Code, Claude Code, Codex, Cursor, Antigravity/agy) as JSON");
     println!("  --setup [--yes]                      Interactive (or non-interactive with --yes) agent registration with backups");
-    println!("  --install <ids>                      Register specific agent(s), comma-separated (with backups), then exit");
+    println!("  --install <ids>                      Register specific agent(s) (kimi-code,claude-code,codex,cursor,antigravity/agy), comma-separated (with backups), then exit");
     println!();
     println!("GUI / RUNTIME OPTIONS:");
     println!("  --config <path.toml>                 Router profile config (default ~/.winbox-mcp/config.toml or WINBOX_MCP_CONFIG)");
@@ -128,14 +137,14 @@ fn print_help() {
     println!("  -V, --version                        Show version (no files created)");
 }
 
-fn run_stdio_server(config_path: PathBuf) -> i32 {
+fn run_stdio_server(config_path: PathBuf, mcp_mode: winbox_mcp::tools::McpMode) -> i32 {
     let manager = Arc::new(RouterManager::new(config_path.clone()));
-    eprintln!("winbox-mcp: starting MCP stdio server (config: {})", config_path.display());
+    eprintln!("winbox-mcp: starting MCP stdio server (mode: {}, config: {})", mcp_mode.as_str(), config_path.display());
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build() {
         Ok(rt) => rt,
         Err(e) => { eprintln!("winbox-mcp: failed to build tokio runtime: {e}"); return 1; }
     };
-    match rt.block_on(winbox_mcp::server::run_stdio(manager)) {
+    match rt.block_on(winbox_mcp::server::run_stdio_with_mode(manager, mcp_mode)) {
         Ok(()) => 0,
         Err(e) => { eprintln!("winbox-mcp: fatal stdio error: {e}"); 1 }
     }
@@ -173,6 +182,9 @@ fn run_gui(config_path: PathBuf, theme: Option<String>, profile: Option<String>,
 }
 
 fn run_cli_agents(cli: &Cli, config_path: &PathBuf) -> Option<i32> {
+    let reg_opts = plugplay::RegisterOptions {
+        code_mode: cli.mcp_mode == winbox_mcp::tools::McpMode::Code,
+    };
     if cli.detect_agents {
         match serde_json::to_string_pretty(&plugplay::detect_agents()) {
             Ok(json) => { println!("{json}"); return Some(0); }
@@ -184,7 +196,7 @@ fn run_cli_agents(cli: &Cli, config_path: &PathBuf) -> Option<i32> {
         let agents: Vec<_> = plugplay::detect_agents().into_iter().filter(|a| a.detected).collect();
         println!("WinboxMCP plug-and-play setup");
         println!("Config: {} | executable: {}", config_path.display(), exe.display());
-        if agents.is_empty() { println!("No MCP agents detected (Kimi Code, Claude Code, Codex, Cursor)."); return Some(0); }
+        if agents.is_empty() { println!("No MCP agents detected (Kimi Code, Claude Code, Codex, Cursor, Antigravity/agy)."); return Some(0); }
         let mut failures = 0;
         for info in &agents {
             let mut yes = cli.yes;
@@ -200,7 +212,7 @@ fn run_cli_agents(cli: &Cli, config_path: &PathBuf) -> Option<i32> {
                 }
             }
             if !yes { continue; }
-            match plugplay::register_agent(info, &exe, config_path) {
+            match plugplay::register_agent_with_options(info, &exe, config_path, reg_opts) {
                 Ok(out) => {
                     let b = out.backup_path.map(|p| p.display().to_string()).unwrap_or_else(|| "new config file (nothing to back up)".into());
                     println!("OK {} -> {} | backup: {}", out.label, out.config_path.display(), b);
@@ -212,14 +224,15 @@ fn run_cli_agents(cli: &Cli, config_path: &PathBuf) -> Option<i32> {
         return Some(if failures == 0 { 0 } else { 1 });
     }
     if !cli.install.is_empty() {
+        let exe = match std::env::current_exe() { Ok(p) => p, Err(e) => { eprintln!("cannot resolve exe path: {e}"); return Some(1); } };
         let mut failures = 0;
         for id in &cli.install {
             let Some(info) = plugplay::agent_by_id(id) else {
-                eprintln!("unknown agent '{id}' (expected kimi-code, claude-code, codex or cursor)");
+                eprintln!("unknown agent '{id}' (expected kimi-code, claude-code, codex, cursor or antigravity/agy)");
                 failures += 1;
                 continue;
             };
-            match plugplay::register_agent_for(&info.id) {
+            match plugplay::register_agent_with_options(&info, &exe, config_path, reg_opts) {
                 Ok(out) => {
                     let b = out.backup_path.map(|p| p.display().to_string()).unwrap_or_else(|| "new config file (nothing to back up)".into());
                     println!("OK {} -> {} | backup: {}", out.label, out.config_path.display(), b);
@@ -258,7 +271,7 @@ fn main() {
 
     let auto_stdio = !cli.gui && (cli.stdio || os::stdin_is_pipe());
     if auto_stdio {
-        process::exit(run_stdio_server(config_path));
+        process::exit(run_stdio_server(config_path, cli.mcp_mode));
     }
 
     let prev = std::panic::take_hook();

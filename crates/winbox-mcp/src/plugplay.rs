@@ -14,6 +14,8 @@ pub struct AgentInfo {
     pub config_path: PathBuf,
     pub config_exists: bool,
     pub already_registered: bool,
+    pub registered_command: Option<String>,
+    pub matches_current_exe: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -22,6 +24,11 @@ pub struct RegistrationOutcome {
     pub label: String,
     pub config_path: PathBuf,
     pub backup_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegisterOptions {
+    pub code_mode: bool,
 }
 
 pub const EXAMPLE_CONFIG_TOML: &str = r#"# WinboxMCP configuration (auto-created on first run).
@@ -64,6 +71,7 @@ fn normalize_id(raw: &str) -> Option<&'static str> {
         "claude" | "claude-code" | "claudecode" => Some("claude-code"),
         "codex" | "codex-cli" => Some("codex"),
         "cursor" => Some("cursor"),
+        "agy" | "antigravity" | "antigravity-cli" | "antigravity-ide" => Some("antigravity"),
         _ => None,
     }
 }
@@ -81,6 +89,7 @@ fn config_path_for(id: &str, home: &Path) -> PathBuf {
         "claude-code" => home.join(".claude.json"),
         "codex" => home.join(".codex").join("config.toml"),
         "cursor" => home.join(".cursor").join("mcp.json"),
+        "antigravity" => home.join(".gemini").join("config").join("mcp_config.json"),
         _ => home.join("unknown"),
     }
 }
@@ -91,6 +100,7 @@ fn label_for(id: &str) -> &'static str {
         "claude-code" => "Claude Code",
         "codex" => "Codex CLI",
         "cursor" => "Cursor",
+        "antigravity" => "Antigravity (agy)",
         _ => "Unknown",
     }
 }
@@ -110,10 +120,50 @@ fn has_path_command(exe_names: &[&str]) -> bool {
     false
 }
 
+fn normalize_exe_cmp(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed.strip_prefix("//?/").unwrap_or(&trimmed);
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_string()
+    }
+}
+
+fn paths_match(registered: &str, current_exe: &Path) -> bool {
+    let a = normalize_exe_cmp(registered);
+    let b = normalize_exe_cmp(&current_exe.to_string_lossy());
+    !a.is_empty() && a == b
+}
+
+fn registered_command_from(path: &Path, toml_format: bool) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    if toml_format {
+        let val = raw.parse::<toml::Value>().ok()?;
+        return val
+            .get("mcp_servers")
+            .and_then(|m| m.get("winbox").or_else(|| m.get("winbox-mcp")))
+            .and_then(|w| w.get("command"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_string);
+    }
+    let val = serde_json::from_str::<Json>(&raw).ok()?;
+    val.get("mcpServers")
+        .and_then(|m| m.get("winbox").or_else(|| m.get("winbox-mcp")))
+        .and_then(|w| w.get("command"))
+        .and_then(Json::as_str)
+        .map(str::to_string)
+}
+
 fn build_agent_info(id: &str, home: &Path, detected: bool) -> AgentInfo {
     let config_path = config_path_for(id, home);
     let config_exists = config_path.exists();
-    let already_registered = is_registered(&config_path, id == "codex");
+    let registered_command = registered_command_from(&config_path, id == "codex");
+    let already_registered = registered_command.is_some();
+    let matches_current_exe = match (&registered_command, std::env::current_exe().ok()) {
+        (Some(cmd), Some(exe)) => paths_match(cmd, &exe),
+        _ => false,
+    };
     AgentInfo {
         id: id.to_string(),
         label: label_for(id).to_string(),
@@ -121,6 +171,8 @@ fn build_agent_info(id: &str, home: &Path, detected: bool) -> AgentInfo {
         config_path,
         config_exists,
         already_registered,
+        registered_command,
+        matches_current_exe,
     }
 }
 
@@ -130,6 +182,7 @@ pub fn detect_agents_in(home: &Path) -> Vec<AgentInfo> {
         ("claude-code", home.join(".claude.json").is_file() || home.join(".claude").is_dir()),
         ("codex", home.join(".codex").is_dir()),
         ("cursor", home.join(".cursor").is_dir()),
+        ("antigravity", home.join(".gemini").join("config").is_dir() || home.join(".gemini").join("antigravity").is_dir() || home.join(".gemini").join("antigravity-cli").is_dir()),
     ];
     candidates.iter().map(|(id, found)| build_agent_info(id, home, *found)).collect()
 }
@@ -142,9 +195,14 @@ pub fn detect_agents() -> Vec<AgentInfo> {
         ("claude-code", has_path_command(&["claude"])),
         ("codex", has_path_command(&["codex"])),
         ("cursor", has_path_command(&["cursor", "Cursor"])),
+        ("antigravity", has_path_command(&["agy"])),
     ];
-    for (agent, (_, path_hit)) in list.iter_mut().zip(path_hits) {
-        if path_hit { agent.detected = true; }
+    for (id, path_hit) in path_hits {
+        if path_hit {
+            if let Some(agent) = list.iter_mut().find(|a| a.id == id) {
+                agent.detected = true;
+            }
+        }
     }
     list
 }
@@ -157,18 +215,6 @@ pub fn agent_by_id_in(id: &str, home: &Path) -> Option<AgentInfo> {
 pub fn agent_by_id(id: &str) -> Option<AgentInfo> {
     let canonical = normalize_id(id)?;
     detect_agents().into_iter().find(|a| a.id == canonical)
-}
-
-fn is_registered(path: &Path, toml_format: bool) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else { return false };
-    if toml_format {
-        if let Ok(val) = raw.parse::<toml::Value>() {
-            return val.get("mcp_servers").and_then(|m| m.get("winbox")).and_then(|w| w.get("command")).is_some();
-        }
-        return false;
-    }
-    let Ok(val) = serde_json::from_str::<Json>(&raw) else { return false };
-    val.get("mcpServers").and_then(|m| m.get("winbox").or_else(|| m.get("winbox-mcp"))).and_then(|w| w.get("command")).is_some()
 }
 
 fn backup_file(path: &Path) -> Result<Option<PathBuf>, String> {
@@ -206,6 +252,15 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
 }
 
 pub fn register_agent(info: &AgentInfo, exe_path: &Path, config_path: &Path) -> Result<RegistrationOutcome, String> {
+    register_agent_with_options(info, exe_path, config_path, RegisterOptions::default())
+}
+
+pub fn register_agent_with_options(
+    info: &AgentInfo,
+    exe_path: &Path,
+    config_path: &Path,
+    opts: RegisterOptions,
+) -> Result<RegistrationOutcome, String> {
     let exe_str = exe_path.to_string_lossy().replace('\\', "/");
     let cfg_str = config_path.to_string_lossy().replace('\\', "/");
     if let Some(parent) = info.config_path.parent() {
@@ -226,6 +281,10 @@ pub fn register_agent(info: &AgentInfo, exe_path: &Path, config_path: &Path) -> 
         tbl.insert("command", value(exe_str.as_str()));
         let mut arr = Array::new();
         arr.push("--stdio");
+        if opts.code_mode {
+            arr.push("--code-mode");
+        }
+        arr.push("--config");
         arr.push(cfg_str.as_str());
         tbl.insert("args", Item::Value(Value::Array(arr)));
         let mut env_tbl = Table::new();
@@ -249,10 +308,16 @@ pub fn register_agent(info: &AgentInfo, exe_path: &Path, config_path: &Path) -> 
         if !map.get("mcpServers").map(|v| v.is_object()).unwrap_or(false) {
             map.insert("mcpServers".into(), Json::Object(serde_json::Map::new()));
         }
+        let mut args = vec!["--stdio".to_string()];
+        if opts.code_mode {
+            args.push("--code-mode".to_string());
+        }
+        args.push("--config".to_string());
+        args.push(cfg_str.clone());
         let servers = map.get_mut("mcpServers").and_then(Json::as_object_mut).unwrap();
         servers.insert("winbox".into(), serde_json::json!({
             "command": exe_str,
-            "args": ["--stdio", "--config", cfg_str],
+            "args": args,
             "env": { "WINBOX_MCP_CONFIG": cfg_str },
         }));
         format!("{}\n", serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?)
@@ -267,10 +332,45 @@ pub fn register_agent(info: &AgentInfo, exe_path: &Path, config_path: &Path) -> 
 }
 
 pub fn register_agent_for(id: &str) -> Result<RegistrationOutcome, String> {
-    let info = agent_by_id(id).ok_or_else(|| format!("unknown agent '{id}' (expected kimi-code, claude-code, codex or cursor)"))?;
+    let info = agent_by_id(id).ok_or_else(|| format!("unknown agent '{id}' (expected kimi-code, claude-code, codex, cursor or antigravity)"))?;
     let exe = std::env::current_exe().map_err(|e| format!("cannot resolve current executable path: {e}"))?;
     let cfg = default_config_path();
-    register_agent(&info, &exe, &cfg)
+    register_agent_with_options(&info, &exe, &cfg, RegisterOptions::default())
+}
+
+pub fn restart_agy_server() -> Result<String, String> {
+    let agy_exe = crate::agent_chat::locate_agy_cli()?;
+    let out = std::process::Command::new(&agy_exe)
+        .args(["server", "restart", "--wait"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Falha ao executar '{} server restart --wait': {e}", agy_exe.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        let detail = if !stdout.is_empty() {
+            stdout
+        } else if !stderr.is_empty() {
+            stderr
+        } else {
+            "ok".to_string()
+        };
+        Ok(format!("Servidor agy reiniciado com sucesso ({detail})."))
+    } else {
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "desconhecido".to_string());
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            "sem detalhes".to_string()
+        };
+        Err(format!("'agy server restart --wait' falhou (codigo {code}): {detail}"))
+    }
 }
 
 #[cfg(test)]
@@ -324,10 +424,97 @@ mod tests {
         let codex_raw = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(codex_raw.contains("# keep this comment"));
         assert!(codex_raw.contains("[mcp_servers.winbox]"));
-        assert!(codex_raw.contains("[mcp_servers.node_repl]"));
-        let cursor: Json = serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
-        assert_eq!(cursor["mcpServers"]["winbox"]["command"], "C:/Tools/winbox-mcp.exe");
-        assert_eq!(agent_by_id_in("cursor", &home).unwrap().already_registered, true);
+        assert_eq!(codex_raw.contains("[mcp_servers.node_repl]"), true);
+        let codex_val: toml::Value = codex_raw.parse().unwrap();
+        assert_eq!(
+            codex_val["mcp_servers"]["winbox"]["args"].as_array().unwrap(),
+            &vec![
+                toml::Value::String("--stdio".into()),
+                toml::Value::String("--config".into()),
+                toml::Value::String(cfg.to_string_lossy().replace('\\', "/")),
+            ]
+        );
+        let cursor_info = agent_by_id_in("cursor", &home).unwrap();
+        assert!(cursor_info.already_registered);
+        assert_eq!(cursor_info.registered_command.as_deref(), Some("C:/Tools/winbox-mcp.exe"));
+        assert!(!cursor_info.matches_current_exe);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn antigravity_detection_registration_backup_and_preserves_servers() {
+        let home = temp_dir();
+        let mcp_dir = home.join(".gemini").join("config");
+        fs::create_dir_all(&mcp_dir).unwrap();
+        let mcp_cfg = mcp_dir.join("mcp_config.json");
+        fs::write(
+            &mcp_cfg,
+            r#"{
+  "mcpServers": {
+    "rea": { "command": "rea-mcp" },
+    "chrome-devtools-mcp": { "command": "npx", "args": ["chrome-devtools-mcp"] },
+    "blender-mcp": { "command": "uvx", "args": ["blender-mcp"] }
+  }
+}"#,
+        ).unwrap();
+
+        for alias in ["agy", "antigravity", "antigravity-cli", "antigravity-ide"] {
+            let info = agent_by_id_in(alias, &home).expect("alias should resolve to antigravity");
+            assert_eq!(info.id, "antigravity");
+            assert_eq!(info.label, "Antigravity (agy)");
+            assert!(info.detected);
+            assert!(info.config_exists);
+            assert!(!info.already_registered);
+            assert_eq!(info.config_path, mcp_cfg);
+        }
+
+        let agent = agent_by_id_in("agy", &home).unwrap();
+        let exe = PathBuf::from("C:/Tools/winbox-mcp.exe");
+        let cfg = home.join(".winbox-mcp/config.toml");
+        ensure_config(&cfg).unwrap();
+
+        let outcome = register_agent(&agent, &exe, &cfg).unwrap();
+        assert_eq!(outcome.agent_id, "antigravity");
+        assert!(outcome.backup_path.as_ref().map(|p| p.exists()).unwrap_or(false));
+
+        let parsed: Json = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+        assert_eq!(parsed["mcpServers"]["rea"]["command"], "rea-mcp");
+        assert_eq!(parsed["mcpServers"]["chrome-devtools-mcp"]["command"], "npx");
+        assert_eq!(parsed["mcpServers"]["blender-mcp"]["command"], "uvx");
+        assert_eq!(parsed["mcpServers"]["winbox"]["command"], "C:/Tools/winbox-mcp.exe");
+        assert_eq!(parsed["mcpServers"]["winbox"]["args"][0], "--stdio");
+        assert!(agent_by_id_in("antigravity", &home).unwrap().already_registered);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn register_with_options_toggles_code_mode_flag() {
+        let home = temp_dir();
+        fs::create_dir_all(home.join(".kimi-code")).unwrap();
+        fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        let exe = PathBuf::from("C:/Tools/winbox-mcp.exe");
+        let cfg = home.join(".winbox-mcp/config.toml");
+        ensure_config(&cfg).unwrap();
+        let cfg_str = cfg.to_string_lossy().replace('\\', "/");
+
+        for agent_id in ["antigravity", "kimi-code"] {
+            let info = agent_by_id_in(agent_id, &home).unwrap();
+            register_agent_with_options(&info, &exe, &cfg, RegisterOptions { code_mode: false }).unwrap();
+            let parsed_hybrid: Json = serde_json::from_str(&fs::read_to_string(&info.config_path).unwrap()).unwrap();
+            assert_eq!(
+                parsed_hybrid["mcpServers"]["winbox"]["args"],
+                serde_json::json!(["--stdio", "--config", cfg_str])
+            );
+
+            register_agent_with_options(&info, &exe, &cfg, RegisterOptions { code_mode: true }).unwrap();
+            let parsed_code: Json = serde_json::from_str(&fs::read_to_string(&info.config_path).unwrap()).unwrap();
+            assert_eq!(
+                parsed_code["mcpServers"]["winbox"]["args"],
+                serde_json::json!(["--stdio", "--code-mode", "--config", cfg_str])
+            );
+        }
+
         let _ = fs::remove_dir_all(home);
     }
 }

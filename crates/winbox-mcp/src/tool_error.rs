@@ -13,13 +13,17 @@ impl ToolError {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
-            "error": {
-                "kind": self.kind,
-                "message": self.message,
-                "hint": self.hint,
-            }
-        })
+        let mut err = json!({
+            "kind": self.kind,
+            "message": self.message,
+            "hint": self.hint,
+        });
+        if !matches!(self.kind, "config" | "authentication" | "permission" | "invalid_params" | "mode_restricted") {
+            err["code_mode_recovery"] = json!(
+                "If a tool call fails, use Code Mode: call router_search_api(query=...) to discover exact wb.* helpers and live RouterOS .jg schemas, then call router_execute_code(...) to inspect/correlate data and always deliver a complete answer."
+            );
+        }
+        json!({ "error": err })
     }
 
     pub fn from_wb(e: winbox_protocol::Error) -> Self {

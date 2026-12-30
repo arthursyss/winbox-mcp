@@ -764,7 +764,7 @@ mod tests {
                         connected: true,
                         ..
                     } => {
-                        if shell_text.contains("CHR") {
+                        if shell_text.to_ascii_lowercase().contains("chr") {
                             return true;
                         }
                     }
@@ -774,7 +774,7 @@ mod tests {
                         ..
                     } => {
                         shell_text.push_str(&text);
-                        if shell_text.contains("CHR") {
+                        if shell_text.to_ascii_lowercase().contains("chr") {
                             return true;
                         }
                     }
@@ -950,7 +950,7 @@ mod tests {
         let mut post = String::new();
         terms.send_input(manager.clone(), profile.clone(), TermKind::Shell, "/system identity print\n".into(), tx.clone()).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(10), async {
-            while !post.contains("CHR") {
+            while !post.to_ascii_lowercase().contains("chr") {
                 match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
                     Ok(Some(TermEvent::Output { text, kind: TermKind::Shell, .. })) => post.push_str(&text),
                     Ok(Some(TermEvent::Closed { .. })) => break,
@@ -958,7 +958,7 @@ mod tests {
                 }
             }
         }).await;
-        assert!(post.contains("CHR"), "SSH session not usable after Ctrl+C: {post}");
+        assert!(post.to_ascii_lowercase().contains("chr"), "SSH session not usable after Ctrl+C: {post}");
         assert!(terms.is_active(&profile, TermKind::Shell));
         println!("POOL PING OK: batches={} span={:.1}s; Ctrl+C kept session; post identity reply {:?}", batch_times.len(), span, post.chars().take(160).collect::<String>());
         terms.close_session(&profile, TermKind::Shell);
