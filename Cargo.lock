@@ -3988,7 +3988,7 @@ dependencies = [
 
 [[package]]
 name = "winbox-mcp"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "eframe",
  "rhai",
@@ -4005,7 +4005,7 @@ dependencies = [
 
 [[package]]
 name = "winbox-protocol"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes 0.8.4",
  "flate2",
