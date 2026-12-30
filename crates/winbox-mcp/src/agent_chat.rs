@@ -15,6 +15,8 @@ pub enum ApiStyle {
     Anthropic,
     #[serde(rename = "kimi-cli")]
     KimiCli,
+    #[serde(rename = "agy-cli")]
+    AgyCli,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +32,7 @@ pub struct ChatPreset {
 pub fn chat_presets() -> &'static [ChatPreset] {
     &[
         ChatPreset { key: "kimi-cli", label: "Kimi CLI (login do PC)", style: ApiStyle::KimiCli, base_url: "", default_model: "", env_key: "" },
+        ChatPreset { key: "agy-cli", label: "Antigravity CLI (agy)", style: ApiStyle::AgyCli, base_url: "", default_model: "", env_key: "" },
         ChatPreset { key: "kimi", label: "Kimi (Moonshot API)", style: ApiStyle::OpenAI, base_url: "https://api.moonshot.ai/v1", default_model: "kimi-k3.1-pro", env_key: "MOONSHOT_API_KEY" },
         ChatPreset { key: "ollama", label: "Ollama local (sem chave)", style: ApiStyle::OpenAI, base_url: "http://127.0.0.1:11434/v1", default_model: "qwen2.5:7b", env_key: "" },
         ChatPreset { key: "openai", label: "OpenAI", style: ApiStyle::OpenAI, base_url: "https://api.openai.com/v1", default_model: "gpt-4o-mini", env_key: "OPENAI_API_KEY" },
@@ -53,6 +56,8 @@ pub struct ChatSettings {
     pub model: String,
     pub api_key_env: String,
     pub max_tool_rounds: usize,
+    #[serde(default)]
+    pub prefer_code_mode: bool,
 }
 
 impl Default for ChatSettings {
@@ -70,14 +75,17 @@ impl ChatSettings {
             base_url: p.base_url.to_string(),
             model: p.default_model.to_string(),
             api_key_env: p.env_key.to_string(),
-            max_tool_rounds: 8,
+            max_tool_rounds: 12,
+            prefer_code_mode: false,
         }
     }
 
     pub fn apply_preset(&mut self, key: &str) {
         let rounds = self.max_tool_rounds.max(1);
+        let prefer_code_mode = self.prefer_code_mode;
         *self = Self::for_preset(key);
         self.max_tool_rounds = rounds;
+        self.prefer_code_mode = prefer_code_mode;
     }
 }
 
@@ -154,12 +162,12 @@ pub fn endpoint_url(base: &str, style: ApiStyle) -> String {
             else if b.ends_with("/v1") { format!("{b}/messages") }
             else { format!("{b}/v1/messages") }
         }
-        ApiStyle::KimiCli => b.to_string(),
+        ApiStyle::KimiCli | ApiStyle::AgyCli => b.to_string(),
     }
 }
 
-pub fn openai_tools() -> Vec<Json> {
-    tools::tool_definitions().into_iter().map(|t| {
+pub fn openai_tools_for_mode(mode: tools::McpMode) -> Vec<Json> {
+    tools::tool_definitions_for_mode(mode).into_iter().map(|t| {
         json!({
             "type": "function",
             "function": {
@@ -171,20 +179,42 @@ pub fn openai_tools() -> Vec<Json> {
     }).collect()
 }
 
-pub fn anthropic_tools() -> Vec<Json> {
-    tools::tool_definitions().into_iter().map(|t| json!({
+pub fn openai_tools() -> Vec<Json> {
+    openai_tools_for_mode(tools::McpMode::Hybrid)
+}
+
+pub fn anthropic_tools_for_mode(mode: tools::McpMode) -> Vec<Json> {
+    tools::tool_definitions_for_mode(mode).into_iter().map(|t| json!({
         "name": t.get("name").cloned().unwrap_or(Json::Null),
         "description": t.get("description").cloned().unwrap_or(Json::Null),
         "input_schema": t.get("inputSchema").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
     })).collect()
 }
 
+pub fn anthropic_tools() -> Vec<Json> {
+    anthropic_tools_for_mode(tools::McpMode::Hybrid)
+}
+
+const RECOVERY_RULE: &str = "REGRA DE RECUPERACAO (Code Mode sempre disponivel): se qualquer tool retornar erro, NAO desista nem encerre sem resposta. Chame router_search_api para descobrir as funcoes wb.* e schemas .jg reais do roteador, tente alternativa via router_execute_code e SEMPRE entregue uma resposta final clara em portugues do Brasil.";
+const TOOL_ERROR_REMINDER: &str = "\n[Code Mode recovery] Se esta tool falhou, chame router_search_api para descobrir metodos wb.* / schemas .jg e use router_execute_code como alternativa antes de responder.";
+const MAX_ROUNDS_SUMMARY_PROMPT: &str = "Voce atingiu o limite de chamadas de ferramentas neste turno. Com base apenas nas informacoes e resultados de tools ja obtidos acima, redija agora uma resposta final clara e resumida em portugues do Brasil para o usuario.";
+
+fn format_tool_result_for_model(res_str: &str, is_err: bool) -> String {
+    let mut content = cap_chars(res_str, 16000);
+    if is_err && !content.contains("router_search_api") {
+        content.push_str(TOOL_ERROR_REMINDER);
+    }
+    content
+}
+
 fn system_prompt(profile: &str) -> String {
     format!(
-        "Você é o assistente de rede integrado ao WinboxMCP. O profile padrão do roteador ativo nesta conversa é '{}'. \
-         Use SEMPRE as tools router_* disponíveis para obter dados reais do roteador em vez de adivinhar; chame várias tools se precisar correlacionar informações. \
-         Quando o usuário não mencionar outro profile, chame as tools com profile='{}'. Para diagnóstico prefira consultas de leitura. \
+        "Você é o assistente de rede integrado ao WinboxMCP. O profile do roteador ATIVO agora na tela é '{}' (o usuário pode trocar de roteador/aba a qualquer momento — nunca reutilize dados de outro roteador). \
+         Use SEMPRE as tools router_* clássicas disponíveis para obter dados reais do roteador em vez de adivinhar; chame várias tools se precisar correlacionar informações. \
+         Quando estiver em Code Mode (apenas `router_search_api` e `router_execute_code`) ou precisar fazer consultas multi-etapa em um único turno, use `router_search_api` para descobrir métodos e `router_execute_code` para executar a consulta/correlação no roteador em uma única chamada. \
+         Quando o usuário não mencionar outro profile, chame as tools com profile='{}' (ou omita profile para usar o roteador ativo automaticamente). Para diagnóstico prefira consultas de leitura. \
          Nunca tente reboot/reset nem comandos destrutivos sem pedido explícito e confirmação. \
+         {RECOVERY_RULE} \
          Responda em português do Brasil, direto e didático (use listas curtas quando ajudar), resumindo os dados importantes em vez de despejar JSON bruto.",
         profile, profile
     )
@@ -293,7 +323,8 @@ async fn run_openai_loop(settings: &ChatSettings, key: &str, profile: &str, user
     convo_for_start.push(json!({"role":"user","content":user_text}));
     let mut api_messages = vec![json!({"role":"system","content":system_prompt(profile)})];
     api_messages.extend(convo_for_start.iter().cloned());
-    let tools = openai_tools();
+    let mode = if settings.prefer_code_mode { tools::McpMode::Code } else { tools::McpMode::Hybrid };
+    let tools = openai_tools_for_mode(mode);
     let rounds = settings.max_tool_rounds.max(1);
 
     for _ in 0..rounds {
@@ -318,7 +349,7 @@ async fn run_openai_loop(settings: &ChatSettings, key: &str, profile: &str, user
             let res_str = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
             let summary = format!("{} -> {} ({})", name, if is_err { "ERRO" } else { "ok" }, compact_preview(&res_str, 170));
             emit_item(tx, epoch, ChatItem::Tool { summary, is_error: is_err });
-            let tool_msg = json!({"role":"tool","tool_call_id":call_id,"content":cap_chars(&res_str, 16000)});
+            let tool_msg = json!({"role":"tool","tool_call_id":call_id,"content":format_tool_result_for_model(&res_str, is_err)});
             api_messages.push(tool_msg.clone());
         }
         if api_messages.len() > 70 {
@@ -327,7 +358,21 @@ async fn run_openai_loop(settings: &ChatSettings, key: &str, profile: &str, user
             if cut > 1 { api_messages.drain(1..cut); }
         }
     }
-    Err("Atingiu o limite de rodadas seguidas de ferramentas; peça um resumo ou continue em outra mensagem.".into())
+
+    api_messages.push(json!({"role":"user","content":MAX_ROUNDS_SUMMARY_PROMPT}));
+    let final_body = json!({"model": settings.model, "messages": api_messages});
+    let u = url;
+    let h = headers;
+    let resp = tokio::task::spawn_blocking(move || http_post_json(&u, &h, &final_body)).await.map_err(|e| format!("HTTP worker task failed: {e}"))??;
+    let msg = resp.pointer("/choices/0/message").cloned().ok_or_else(|| format!("API response has no choices[0].message: {}", compact_preview(&resp.to_string(), 300)))?;
+    let text = openai_content_text(msg.get("content").unwrap_or(&Json::Null));
+    api_messages.push(msg);
+    if !text.trim().is_empty() {
+        emit_item(tx, epoch, ChatItem::Assistant(text));
+    } else {
+        emit_item(tx, epoch, ChatItem::Info("Aviso: o modelo atingiu o limite de rodadas de ferramentas e encerrou sem texto final.".into()));
+    }
+    Ok(api_messages[1..].to_vec())
 }
 
 async fn run_anthropic_loop(settings: &ChatSettings, key: &str, profile: &str, user_text: &str, base_context: Vec<Json>, manager: &Arc<RouterManager>, epoch: u64, tx: &mpsc::UnboundedSender<ChatUpdate>) -> Result<Vec<Json>, String> {
@@ -338,7 +383,8 @@ async fn run_anthropic_loop(settings: &ChatSettings, key: &str, profile: &str, u
     ];
     let mut convo = base_context;
     convo.push(json!({"role":"user","content":[{"type":"text","text":user_text}]}));
-    let tools = anthropic_tools();
+    let mode = if settings.prefer_code_mode { tools::McpMode::Code } else { tools::McpMode::Hybrid };
+    let tools = anthropic_tools_for_mode(mode);
     let rounds = settings.max_tool_rounds.max(1);
 
     for _ in 0..rounds {
@@ -371,11 +417,37 @@ async fn run_anthropic_loop(settings: &ChatSettings, key: &str, profile: &str, u
             let res_str = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
             let summary = format!("{} -> {} ({})", name, if is_err { "ERRO" } else { "ok" }, compact_preview(&res_str, 170));
             emit_item(tx, epoch, ChatItem::Tool { summary, is_error: is_err });
-            results.push(json!({"type":"tool_result","tool_use_id":id,"content":cap_chars(&res_str, 16000),"is_error":is_err}));
+            results.push(json!({"type":"tool_result","tool_use_id":id,"content":format_tool_result_for_model(&res_str, is_err),"is_error":is_err}));
         }
         convo.push(json!({"role":"user","content":results}));
     }
-    Err("Atingiu o limite de rodadas seguidas de ferramentas; peça um resumo ou continue em outra mensagem.".into())
+
+    if let Some(last) = convo.last_mut().filter(|m| m.get("role").and_then(Json::as_str) == Some("user")) {
+        if let Some(arr) = last.get_mut("content").and_then(Json::as_array_mut) {
+            arr.push(json!({"type":"text","text":MAX_ROUNDS_SUMMARY_PROMPT}));
+        } else {
+            convo.push(json!({"role":"user","content":[{"type":"text","text":MAX_ROUNDS_SUMMARY_PROMPT}]}));
+        }
+    } else {
+        convo.push(json!({"role":"user","content":[{"type":"text","text":MAX_ROUNDS_SUMMARY_PROMPT}]}));
+    }
+    let final_body = json!({"model": settings.model, "max_tokens": 4096, "system": system_prompt(profile), "messages": convo});
+    let u = url;
+    let h = headers;
+    let resp = tokio::task::spawn_blocking(move || http_post_json(&u, &h, &final_body)).await.map_err(|e| format!("HTTP worker task failed: {e}"))??;
+    let blocks = resp.get("content").and_then(Json::as_array).cloned().ok_or_else(|| format!("Anthropic response without content blocks: {}", compact_preview(&resp.to_string(), 300)))?;
+    let texts: Vec<String> = blocks.iter()
+        .filter(|b| b.get("type").and_then(Json::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Json::as_str).map(str::to_string))
+        .collect();
+    let joined = texts.join("\n");
+    if !joined.trim().is_empty() {
+        emit_item(tx, epoch, ChatItem::Assistant(joined));
+    } else {
+        emit_item(tx, epoch, ChatItem::Info("Aviso: o modelo atingiu o limite de rodadas de ferramentas e encerrou sem texto final.".into()));
+    }
+    convo.push(json!({"role":"assistant","content":blocks}));
+    Ok(convo)
 }
 
 #[derive(Debug, PartialEq)]
@@ -495,7 +567,7 @@ async fn run_kimi_cli_once(node_exe: &Path, main_mjs: &Path, workdir: &Path, sid
     let mut stderr = child.stderr.take().ok_or("sem stderr do Kimi CLI")?;
 
     let full_prompt = format!(
-        "[Contexto WinboxMCP] Profile padrao do roteador: '{profile}'. Para consultar o roteador use as tools MCP mcp__winbox__router_* (passe profile='{profile}') em vez de adivinhar. Responda em portugues do Brasil, direto.\n\nPedido do usuario: {prompt}"
+        "[Contexto WinboxMCP] Profile do roteador ATIVO agora na tela: '{profile}' (o usuario pode trocar de roteador/aba a qualquer momento). Passe profile='{profile}' (ou omita profile para usar o roteador ativo automaticamente) e nunca reutilize dados de outro roteador. Para consultar o roteador use as tools MCP mcp__winbox__router_* ou, em Code Mode / consultas multi-etapa em um turno, router_search_api + router_execute_code (mcp__winbox__router_search_api / mcp__winbox__router_execute_code) em vez de adivinhar. {RECOVERY_RULE} Responda em portugues do Brasil, direto.\n\nPedido do usuario: {prompt}"
     );
     stdin.write_all(full_prompt.as_bytes()).await.map_err(|e| format!("erro escrevendo no Kimi CLI: {e}"))?;
     stdin.shutdown().await.map_err(|e| format!("erro fechando stdin do Kimi CLI: {e}"))?;
@@ -576,9 +648,401 @@ async fn run_kimi_cli_loop(settings: &ChatSettings, profile: &str, user_text: &s
     })
 }
 
+#[derive(Debug, PartialEq)]
+pub enum AgyStreamEvent {
+    Session(String),
+    AssistantDelta(String),
+    Tool { summary: String, is_error: bool },
+    Result { conversation_id: Option<String>, response: String, is_error: bool },
+}
+
+fn json_preview(v: &Json, max_chars: usize) -> String {
+    match v {
+        Json::String(s) => compact_preview(s, max_chars),
+        Json::Null => String::new(),
+        other => compact_preview(&other.to_string(), max_chars),
+    }
+}
+
+pub fn parse_agy_stream_line(line: &str) -> Vec<AgyStreamEvent> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') { return Vec::new(); }
+    let Ok(v) = serde_json::from_str::<Json>(trimmed) else { return Vec::new(); };
+    let mut out = Vec::new();
+    match v.get("event").and_then(Json::as_str) {
+        Some("init") => {
+            let cid = v.get("conversation_id")
+                .and_then(Json::as_str)
+                .or_else(|| v.pointer("/init/conversation_id").and_then(Json::as_str));
+            if let Some(c) = cid.filter(|s| !s.trim().is_empty()) {
+                out.push(AgyStreamEvent::Session(c.to_string()));
+            }
+        }
+        Some("step_update") => {
+            let su = v.get("step_update").unwrap_or(&v);
+            let step_type = su.get("step_type").and_then(Json::as_str).unwrap_or("");
+            let is_tool = step_type.to_ascii_lowercase().contains("tool")
+                || su.get("tool_call").is_some()
+                || su.get("tool_name").is_some()
+                || su.get("name").is_some();
+            if is_tool {
+                let raw_name = su.get("tool_name")
+                    .or_else(|| su.pointer("/tool_call/name"))
+                    .or_else(|| su.pointer("/tool_call/function/name"))
+                    .or_else(|| su.get("name"))
+                    .and_then(Json::as_str)
+                    .unwrap_or(if step_type.is_empty() { "tool" } else { step_type });
+                let base_name = raw_name.strip_prefix("mcp__winbox__").unwrap_or(raw_name);
+                let clean_name = if raw_name == "call_mcp_tool" {
+                    let sub_name = su.pointer("/tool_call/arguments/ToolName")
+                        .or_else(|| su.pointer("/arguments/ToolName"))
+                        .or_else(|| su.pointer("/tool_call/input/ToolName"))
+                        .and_then(Json::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match sub_name {
+                        Some(sub) => format!("call_mcp_tool:{}", sub.strip_prefix("mcp__winbox__").unwrap_or(sub)),
+                        None => base_name.to_string(),
+                    }
+                } else {
+                    base_name.to_string()
+                };
+                let state = su.get("state").and_then(Json::as_str).unwrap_or("");
+                let status = su.get("status").and_then(Json::as_str).unwrap_or("");
+                let is_error = su.get("is_error").and_then(Json::as_bool).unwrap_or(false)
+                    || su.get("error").map(|e| !e.is_null()).unwrap_or(false)
+                    || state.eq_ignore_ascii_case("ERROR")
+                    || state.eq_ignore_ascii_case("FAILED")
+                    || status.eq_ignore_ascii_case("ERROR")
+                    || status.eq_ignore_ascii_case("FAILED");
+                let detail = su.get("error")
+                    .or_else(|| su.pointer("/tool_call/error"))
+                    .or_else(|| su.get("output"))
+                    .or_else(|| su.pointer("/tool_call/output"))
+                    .or_else(|| su.get("result"))
+                    .or_else(|| su.get("text_delta"))
+                    .map(|val| json_preview(val, 160))
+                    .unwrap_or_default();
+                let summary = if !detail.is_empty() {
+                    format!("{clean_name} -> {detail}")
+                } else if !state.is_empty() {
+                    format!("{clean_name} ({state})")
+                } else {
+                    clean_name
+                };
+                out.push(AgyStreamEvent::Tool { summary, is_error });
+            } else {
+                let delta = su.get("text_delta")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| su.get("text").and_then(Json::as_str).filter(|s| !s.is_empty()))
+                    .or_else(|| su.get("response").and_then(Json::as_str).filter(|s| !s.is_empty()));
+                if let Some(text) = delta {
+                    out.push(AgyStreamEvent::AssistantDelta(text.to_string()));
+                }
+            }
+        }
+        Some("result") => {
+            let res = v.get("result").unwrap_or(&v);
+            let cid = res.get("conversation_id")
+                .and_then(Json::as_str)
+                .or_else(|| v.get("conversation_id").and_then(Json::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let status = res.get("status").and_then(Json::as_str).unwrap_or("");
+            let is_error = !status.eq_ignore_ascii_case("SUCCESS");
+            let response = res.get("response")
+                .and_then(Json::as_str)
+                .or_else(|| res.get("error").and_then(Json::as_str))
+                .unwrap_or("")
+                .to_string();
+            out.push(AgyStreamEvent::Result { conversation_id: cid, response, is_error });
+        }
+        _ => {}
+    }
+    out
+}
+
+static AGY_CLI_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static AGY_MODELS_CACHE: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+static AGY_MODELS_LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn locate_agy_cli() -> Result<PathBuf, String> {
+    if let Some(cached) = AGY_CLI_CACHE.get() {
+        return Ok(cached.clone());
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("WINBOX_MCP_AGY_BIN") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed));
+        }
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let bin_names: &[&str] = if cfg!(windows) { &["agy.exe", "agy.cmd", "agy"] } else { &["agy"] };
+    for dir in std::env::split_paths(&path_var) {
+        for name in bin_names {
+            candidates.push(dir.join(name));
+        }
+    }
+    if cfg!(windows) {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            if !local_app.trim().is_empty() {
+                candidates.push(PathBuf::from(local_app).join("agy").join("bin").join("agy.exe"));
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        if !home.trim().is_empty() {
+            candidates.push(PathBuf::from(&home).join(".local").join("bin").join("agy"));
+            if cfg!(windows) {
+                candidates.push(PathBuf::from(&home).join(".local").join("bin").join("agy.exe"));
+            }
+        }
+    }
+    let found = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        "Antigravity CLI (agy) nao encontrado. Instale o 'agy' e garanta que esteja no PATH (ou defina WINBOX_MCP_AGY_BIN).".to_string()
+    })?;
+    let _ = AGY_CLI_CACHE.set(found.clone());
+    Ok(found)
+}
+
+pub fn parse_agy_models_output(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_matches(|c: char| c == ' ' || c == '\r' || c == '\n');
+        if line.is_empty() || line.to_ascii_lowercase().starts_with("fetching ") {
+            continue;
+        }
+        if let Some((id_raw, name_raw)) = line.split_once('\t') {
+            let id = id_raw.trim();
+            let name = name_raw.trim();
+            if id.is_empty() {
+                continue;
+            }
+            let display = if name.is_empty() { id.to_string() } else { name.to_string() };
+            out.push((id.to_string(), display));
+        }
+    }
+    out
+}
+
+pub fn cached_agy_cli_models() -> Option<&'static [(String, String)]> {
+    AGY_MODELS_CACHE.get().map(|v| v.as_slice())
+}
+
+pub fn load_agy_cli_models() -> Vec<(String, String)> {
+    if let Some(cached) = AGY_MODELS_CACHE.get() {
+        return cached.clone();
+    }
+    let Ok(exe) = locate_agy_cli() else { return Vec::new(); };
+    let Ok(out) = std::process::Command::new(&exe)
+        .arg("models")
+        .stdin(std::process::Stdio::null())
+        .output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let models = parse_agy_models_output(&String::from_utf8_lossy(&out.stdout));
+    if !models.is_empty() {
+        let _ = AGY_MODELS_CACHE.set(models.clone());
+    }
+    models
+}
+
+pub fn trigger_agy_models_load() {
+    use std::sync::atomic::Ordering;
+    if AGY_MODELS_CACHE.get().is_some() {
+        return;
+    }
+    if AGY_MODELS_LOADING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        std::thread::spawn(|| {
+            let models = load_agy_cli_models();
+            let _ = AGY_MODELS_CACHE.set(models);
+            AGY_MODELS_LOADING.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+struct AgyRunStats {
+    conversation_id: Option<String>,
+    assistant_count: usize,
+    exit_code: i32,
+    stderr_tail: String,
+    result_error: Option<String>,
+}
+
+async fn run_agy_cli_once(
+    agy_exe: &Path,
+    workdir: &Path,
+    cid: Option<&str>,
+    model: &str,
+    prompt: &str,
+    profile: &str,
+    epoch: u64,
+    tx: &mpsc::UnboundedSender<ChatUpdate>,
+) -> Result<AgyRunStats, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    let full_prompt = format!(
+        "[Contexto WinboxMCP] Profile do roteador ATIVO agora na tela: '{profile}' (o usuario pode trocar de roteador/aba a qualquer momento). Passe profile='{profile}' (ou omita profile para usar o roteador ativo automaticamente) e nunca reutilize dados de outro roteador. Para consultar o roteador use as tools MCP router_* ou, em Code Mode / para correlacionar varias tabelas em um unico turno, use router_search_api + router_execute_code em vez de adivinhar. Nao tente executar comandos locais via run_command para consultar o roteador; se as tools MCP router_* nao estiverem carregadas nesta sessao, avise claramente para registrar o WinboxMCP no agy e reiniciar o agy server. {RECOVERY_RULE} Responda em portugues do Brasil, direto.\n\nPedido do usuario: {prompt}"
+    );
+    let mut args: Vec<String> = vec![
+        "-p".into(),
+        full_prompt,
+        "--output-format".into(),
+        "stream-json".into(),
+        "--settings".into(),
+        r#"{"permissions":{"allow":["mcp(winbox/*)"]}}"#.into(),
+        "--disable-slash-commands".into(),
+    ];
+    if !model.trim().is_empty() {
+        args.push("--model".into());
+        args.push(model.trim().to_string());
+    }
+    if let Some(c) = cid {
+        args.push("--conversation".into());
+        args.push(c.to_string());
+    }
+
+    let mut cmd = tokio::process::Command::new(agy_exe);
+    cmd.args(&args)
+        .current_dir(workdir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| format!("Nao consegui iniciar o Antigravity CLI ({}): {e}", agy_exe.display()))?;
+    let stdout = child.stdout.take().ok_or("sem stdout do Antigravity CLI")?;
+    let mut stderr = child.stderr.take().ok_or("sem stderr do Antigravity CLI")?;
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let _ = stderr.read_to_string(&mut buf).await;
+        buf
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut conversation_id = cid.map(str::to_string);
+    let mut deltas = String::new();
+    let mut assistant_count = 0usize;
+    let mut result_seen = false;
+    let mut result_error: Option<String> = None;
+
+    let read_result = tokio::time::timeout(Duration::from_secs(300), async {
+        while let Some(line) = reader.next_line().await.map_err(|e| format!("erro lendo stream-json do Antigravity CLI: {e}"))? {
+            for ev in parse_agy_stream_line(&line) {
+                match ev {
+                    AgyStreamEvent::Session(s) => conversation_id = Some(s),
+                    AgyStreamEvent::AssistantDelta(delta) => deltas.push_str(&delta),
+                    AgyStreamEvent::Tool { summary, is_error } => {
+                        emit_item(tx, epoch, ChatItem::Tool { summary, is_error });
+                    }
+                    AgyStreamEvent::Result { conversation_id: rcid, response, is_error } => {
+                        if let Some(c) = rcid {
+                            conversation_id = Some(c);
+                        }
+                        result_seen = true;
+                        let chosen = if !deltas.trim_end().is_empty() {
+                            deltas.trim_end().to_string()
+                        } else {
+                            response.trim_end().to_string()
+                        };
+                        if !chosen.is_empty() {
+                            if is_error {
+                                result_error = Some(chosen);
+                            } else {
+                                assistant_count += 1;
+                                emit_item(tx, epoch, ChatItem::Assistant(chosen));
+                            }
+                        } else if is_error {
+                            result_error = Some("Antigravity CLI retornou erro sem detalhes.".into());
+                        }
+                    }
+                }
+            }
+        }
+        child.wait().await.map_err(|e| format!("erro esperando Antigravity CLI terminar: {e}"))
+    }).await;
+
+    let status = match read_result {
+        Ok(r) => r?,
+        Err(_) => return Err("Antigravity CLI (agy) excedeu 300s sem terminar (processo encerrado).".into()),
+    };
+    if !result_seen && !deltas.trim_end().is_empty() {
+        assistant_count += 1;
+        emit_item(tx, epoch, ChatItem::Assistant(deltas.trim_end().to_string()));
+    }
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    let stderr_tail: String = stderr_text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").chars().take(500).collect();
+    Ok(AgyRunStats {
+        conversation_id,
+        assistant_count,
+        exit_code: status.code().unwrap_or(-1),
+        stderr_tail,
+        result_error,
+    })
+}
+
+async fn run_agy_cli_loop(settings: &ChatSettings, profile: &str, user_text: &str, base_context: Vec<Json>, epoch: u64, tx: &mpsc::UnboundedSender<ChatUpdate>) -> Result<Vec<Json>, String> {
+    let agy_exe = locate_agy_cli()?;
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
+    let workdir = PathBuf::from(home).join(".winbox-mcp").join("agy-chat-workspace");
+    std::fs::create_dir_all(&workdir).map_err(|e| format!("cannot create {}: {e}", workdir.display()))?;
+    let cid: Option<String> = base_context.first().and_then(|v| v.get("agy_conversation_id")).and_then(Json::as_str).map(str::to_string);
+
+    let first = run_agy_cli_once(&agy_exe, &workdir, cid.as_deref(), &settings.model, user_text, profile, epoch, tx).await?;
+    let mut stats = if first.exit_code != 0 && first.assistant_count == 0 && cid.is_some() {
+        emit_item(tx, epoch, ChatItem::Info("Sessao anterior do agy expirada; iniciando conversa nova.".into()));
+        run_agy_cli_once(&agy_exe, &workdir, None, &settings.model, user_text, profile, epoch, tx).await?
+    } else {
+        first
+    };
+
+    if stats.assistant_count == 0 && stats.result_error.is_none() && stats.exit_code == 0 {
+        if let Some(conv_id) = stats.conversation_id.clone() {
+            let synth_prompt = "Com base nos resultados das tools ja executadas acima (ou usando router_search_api + router_execute_code se ainda faltar algum dado), escreva agora a resposta final resumida em portugues do Brasil para o usuario.";
+            stats = run_agy_cli_once(&agy_exe, &workdir, Some(&conv_id), &settings.model, synth_prompt, profile, epoch, tx).await?;
+        }
+    }
+
+    if let Some(err) = stats.result_error {
+        if stats.assistant_count == 0 {
+            return Err(err);
+        }
+    }
+    if stats.exit_code != 0 && stats.assistant_count == 0 {
+        return Err(format!(
+            "Antigravity CLI (agy) terminou com codigo {}: {}",
+            stats.exit_code,
+            if stats.stderr_tail.is_empty() { "sem mensagem em stderr" } else { &stats.stderr_tail }
+        ));
+    }
+    if stats.assistant_count == 0 {
+        emit_item(
+            tx,
+            epoch,
+            ChatItem::Info("Aviso: o agy encerrou o turno sem enviar texto final apos executar as tools. Tente reenviar a pergunta ou trocar o modelo no seletor acima.".into()),
+        );
+    }
+    Ok(match stats.conversation_id {
+        Some(c) => vec![json!({"agy_conversation_id": c})],
+        None => base_context,
+    })
+}
+
 pub async fn run_turn(settings: ChatSettings, typed_api_key: String, profile: String, user_text: String, base_context: Vec<Json>, epoch: u64, manager: Arc<RouterManager>, tx: mpsc::UnboundedSender<ChatUpdate>) {
     if settings.style == ApiStyle::KimiCli || settings.preset == "kimi-cli" {
         let result = run_kimi_cli_loop(&settings, &profile, &user_text, base_context.clone(), epoch, &tx).await;
+        match result {
+            Ok(ctx) => { let _ = tx.send(ChatUpdate::Done { epoch, context: ctx, error: None }); }
+            Err(e) => { let _ = tx.send(ChatUpdate::Done { epoch, context: base_context, error: Some(e) }); }
+        }
+        return;
+    }
+    if settings.style == ApiStyle::AgyCli || settings.preset == "agy-cli" {
+        let result = run_agy_cli_loop(&settings, &profile, &user_text, base_context.clone(), epoch, &tx).await;
         match result {
             Ok(ctx) => { let _ = tx.send(ChatUpdate::Done { epoch, context: ctx, error: None }); }
             Err(e) => { let _ = tx.send(ChatUpdate::Done { epoch, context: base_context, error: Some(e) }); }
@@ -596,7 +1060,7 @@ pub async fn run_turn(settings: ChatSettings, typed_api_key: String, profile: St
     let result = match settings.style {
         ApiStyle::OpenAI => run_openai_loop(&settings, &key, &profile, &user_text, base_context.clone(), &manager, epoch, &tx).await,
         ApiStyle::Anthropic => run_anthropic_loop(&settings, &key, &profile, &user_text, base_context.clone(), &manager, epoch, &tx).await,
-        ApiStyle::KimiCli => unreachable!(),
+        ApiStyle::KimiCli | ApiStyle::AgyCli => unreachable!(),
     };
     match result {
         Ok(ctx) => { let _ = tx.send(ChatUpdate::Done { epoch, context: ctx, error: None }); }
@@ -618,10 +1082,12 @@ mod tests {
     fn endpoints_and_tools_shapes_are_valid() {
         assert_eq!(endpoint_url("https://api.moonshot.ai/v1/", ApiStyle::OpenAI), "https://api.moonshot.ai/v1/chat/completions");
         assert_eq!(endpoint_url("https://api.anthropic.com", ApiStyle::Anthropic), "https://api.anthropic.com/v1/messages");
-        let tool_count = tools::tool_definitions().len();
+        let tool_count = tools::tool_definitions_for_mode(tools::McpMode::Hybrid).len();
         assert!(tool_count >= 8);
         assert_eq!(openai_tools().len(), tool_count);
         assert_eq!(anthropic_tools().len(), tool_count);
+        assert_eq!(openai_tools_for_mode(tools::McpMode::Code).len(), 2);
+        assert_eq!(anthropic_tools_for_mode(tools::McpMode::Code).len(), 2);
         assert_eq!(openai_tools()[0]["type"], "function");
         assert!(anthropic_tools()[0].get("input_schema").is_some());
     }
@@ -741,5 +1207,75 @@ mod tests {
         assert_eq!(ChatSettings::default().preset, "kimi-cli");
         let rt: ChatSettings = toml::from_str(&raw).unwrap();
         assert_eq!(rt.style, ApiStyle::KimiCli);
+    }
+
+    #[test]
+    fn agy_cli_stream_json_parser_handles_real_event_shapes() {
+        let lines = [
+            r#"{"event":"init","conversation_id":"e6aa4195-3e51-4689-94aa-6841ee5562fc","init":{"model":"gemini-4-hydrogen-low"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"e6aa4195-3e51-4689-94aa-6841ee5562fc","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"PONG\n"}}"#,
+            r#"{"event":"step_update","step_update":{"conversation_id":"e6aa4195-3e51-4689-94aa-6841ee5562fc","step_index":2,"state":"DONE","step_type":"tool_call","tool_name":"mcp__winbox__router_list_profiles","output":"[\"lab_chr\"]"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"e6aa4195-3e51-4689-94aa-6841ee5562fc","status":"SUCCESS","response":"PONG\n"}}"#,
+            r#"{"event":"result","result":{"conversation_id":"e6aa4195-3e51-4689-94aa-6841ee5562fc","status":"ERROR","error":"rate limited"}}"#,
+            "plain non-json banner line",
+        ];
+        let mut events = Vec::new();
+        for l in lines {
+            events.extend(parse_agy_stream_line(l));
+        }
+        assert_eq!(events, vec![
+            AgyStreamEvent::Session("e6aa4195-3e51-4689-94aa-6841ee5562fc".into()),
+            AgyStreamEvent::AssistantDelta("PONG\n".into()),
+            AgyStreamEvent::Tool { summary: "router_list_profiles -> [\"lab_chr\"]".into(), is_error: false },
+            AgyStreamEvent::Result {
+                conversation_id: Some("e6aa4195-3e51-4689-94aa-6841ee5562fc".into()),
+                response: "PONG\n".into(),
+                is_error: false,
+            },
+            AgyStreamEvent::Result {
+                conversation_id: Some("e6aa4195-3e51-4689-94aa-6841ee5562fc".into()),
+                response: "rate limited".into(),
+                is_error: true,
+            },
+        ]);
+
+        let agy_settings = ChatSettings::for_preset("agy-cli");
+        assert_eq!(agy_settings.max_tool_rounds, 12);
+        let raw = toml::to_string_pretty(&agy_settings).unwrap();
+        assert!(raw.contains("agy-cli"));
+        let roundtrip: ChatSettings = toml::from_str(&raw).unwrap();
+        assert_eq!(roundtrip.preset, "agy-cli");
+        assert_eq!(roundtrip.style, ApiStyle::AgyCli);
+
+        let extra = [
+            r#"{"event":"step_update","step_update":{"step_type":"tool_call","tool_name":"call_mcp_tool","tool_call":{"arguments":{"ToolName":"router_execute_code"}},"output":"ok"}}"#,
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"","text":"Resumo final"}}"#,
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","response":"Fallback response"}}"#,
+        ];
+        let mut extra_events = Vec::new();
+        for l in extra {
+            extra_events.extend(parse_agy_stream_line(l));
+        }
+        assert_eq!(extra_events, vec![
+            AgyStreamEvent::Tool { summary: "call_mcp_tool:router_execute_code -> ok".into(), is_error: false },
+            AgyStreamEvent::AssistantDelta("Resumo final".into()),
+            AgyStreamEvent::AssistantDelta("Fallback response".into()),
+        ]);
+
+        let err_res = format_tool_result_for_model("{\"error\":\"boom\"}", true);
+        assert!(err_res.contains("router_search_api"));
+        let already = format_tool_result_for_model("use router_search_api instead", true);
+        assert!(!already.contains("[Code Mode recovery]"));
+    }
+
+    #[test]
+    fn agy_models_parser_handles_tab_separated_lines() {
+        let raw = "\nFetching available models...\n\ngemini-4-hydrogen-low\tGemini 4 Hydrogen Low\nclaude-sonnet-4-6\tClaude Sonnet 4.6\ngpt-5.4\t\n";
+        let parsed = parse_agy_models_output(raw);
+        assert_eq!(parsed, vec![
+            ("gemini-4-hydrogen-low".to_string(), "Gemini 4 Hydrogen Low".to_string()),
+            ("claude-sonnet-4-6".to_string(), "Claude Sonnet 4.6".to_string()),
+            ("gpt-5.4".to_string(), "gpt-5.4".to_string()),
+        ]);
     }
 }

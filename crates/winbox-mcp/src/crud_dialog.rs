@@ -97,7 +97,7 @@ impl CrudDialog {
             "registered_vlan_ids", "mst_config_digest", "root_port", "slave", "power_limited", "passthrough",
         ];
         let mut ordered: Vec<FormFieldSpec> = specs.into_iter()
-            .filter(|s| !s.key.starts_with("field_") && !hidden_keys.contains(&s.key.as_str()) && !hidden_kinds.contains(&s.kind.as_str()))
+            .filter(|s| !s.read_only && !s.key.starts_with("field_") && !hidden_keys.contains(&s.key.as_str()) && !hidden_kinds.contains(&s.kind.as_str()))
             .collect();
         ordered.sort_by_key(|s| match s.key.as_str() {
             "name" => 0,
@@ -238,20 +238,38 @@ impl CrudDialog {
                                     }
                                 } else {
                                     let entry = self.values.entry(spec.key.clone()).or_default();
-                                    let opts = suggestions.get(&spec.key);
-                                    if let Some(opts) = opts.filter(|o| !o.is_empty()) {
+                                    let mut merged_opts: Vec<String> = Vec::new();
+                                    for opt in &spec.enum_options {
+                                        if !opt.is_empty() && !merged_opts.contains(opt) {
+                                            merged_opts.push(opt.clone());
+                                        }
+                                    }
+                                    if let Some(dyn_opts) = suggestions.get(&spec.key) {
+                                        for opt in dyn_opts {
+                                            if !opt.is_empty() && !merged_opts.contains(opt) {
+                                                merged_opts.push(opt.clone());
+                                            }
+                                        }
+                                    }
+                                    if !merged_opts.is_empty() {
                                         let current = if entry.is_empty() { "(empty)".to_string() } else { entry.clone() };
                                         egui::ComboBox::from_id_salt(("crud_field_combo", spec.numeric_id))
                                             .selected_text(RichText::new(current).color(pal.text))
                                             .width(290.0)
                                             .show_ui(ui, |ui| {
                                                 if ui.selectable_label(entry.is_empty(), "(empty)").clicked() { entry.clear(); }
-                                                for opt in opts {
+                                                for opt in &merged_opts {
                                                     if ui.selectable_label(entry == opt, opt).clicked() {
                                                         *entry = opt.clone();
                                                     }
                                                 }
                                             });
+                                    } else if matches!(spec.kind.as_str(), "password" | "secret") {
+                                        let def_hint = spec.default_value.as_ref().map(json_to_input_str).filter(|s| !s.is_empty()).map(|s| format!("default: {s}"));
+                                        let hint_owned = def_hint.unwrap_or_else(|| default_hint(&spec.key, &spec.kind).to_string());
+                                        ui.add(egui::TextEdit::singleline(entry).password(true).hint_text(hint_owned).desired_width(290.0));
+                                    } else if matches!(spec.kind.as_str(), "script" | "multilinestring") {
+                                        ui.add(egui::TextEdit::multiline(entry).desired_rows(5).code_editor().desired_width(290.0));
                                     } else {
                                         let def_hint = spec.default_value.as_ref().map(json_to_input_str).filter(|s| !s.is_empty()).map(|s| format!("default: {s}"));
                                         let hint_owned = def_hint.unwrap_or_else(|| default_hint(&spec.key, &spec.kind).to_string());
@@ -428,7 +446,17 @@ mod tests {
     use super::*;
 
     fn spec(key: &str, kind: &str) -> FormFieldSpec {
-        FormFieldSpec { key: key.into(), label: key.into(), kind: kind.into(), numeric_id: 1, default_value: None }
+        FormFieldSpec { key: key.into(), label: key.into(), kind: kind.into(), numeric_id: 1, default_value: None, read_only: false, enum_options: Vec::new() }
+    }
+
+    #[test]
+    fn apply_schema_excludes_readonly_specs() {
+        let mut d = CrudDialog::for_new("Bridge", "Bridge", vec![20, 0]);
+        let mut ro = spec("dynamic_state", "string");
+        ro.read_only = true;
+        d.apply_schema(vec![spec("name", "string"), ro]);
+        assert_eq!(d.specs.len(), 1);
+        assert_eq!(d.specs[0].key, "name");
     }
 
     #[test]
